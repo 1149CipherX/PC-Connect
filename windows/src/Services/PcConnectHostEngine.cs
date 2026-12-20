@@ -1,0 +1,1140 @@
+using System.Collections.Concurrent;
+using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Text;
+using PcConnect.WindowsHost.Protocol;
+using PcConnect.WindowsHost.Security;
+
+namespace PcConnect.WindowsHost.Services;
+
+public sealed record PendingAccessRequest(
+    string RequestId,
+    string Kind,
+    string DeviceId,
+    string DeviceName,
+    string RemoteEndpoint,
+    DateTimeOffset RequestedAt);
+
+public sealed record ActiveSessionInfo(
+    string SessionId,
+    string DeviceId,
+    string DeviceName,
+    string RemoteEndpoint,
+    DateTimeOffset ConnectedAt);
+
+public sealed class HostStateChangedEventArgs : EventArgs
+{
+    public required bool IsRunning { get; init; }
+    public required string Status { get; init; }
+    public required string Detail { get; init; }
+    public required string PairingPin { get; init; }
+    public required string CertFingerprint { get; init; }
+    public required IReadOnlyList<string> LocalIpAddresses { get; init; }
+    public required IReadOnlyList<PairedDeviceRecord> PairedDevices { get; init; }
+    public required IReadOnlyList<PendingAccessRequest> PendingRequests { get; init; }
+    public ActiveSessionInfo? ActiveSession { get; init; }
+}
+
+/// <summary>
+/// Full Windows host runtime: UDP LAN discovery, TLS control/media servers, 6-digit pairing + explicit approval,
+/// live screen capture, mouse/keyboard SendInput, clipboard sync, and WASAPI loopback audio streaming.
+/// </summary>
+public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestService, IHostTransportService, IDisposable
+{
+    private readonly HostIdentityStore _identity;
+    private readonly WindowsScreenCaptureService _screenCapture;
+    private readonly WindowsInputService _inputService;
+    private readonly WindowsAudioCaptureService _audioCapture;
+    private readonly WindowsClipboardService _clipboardService;
+    private readonly object _stateLock = new();
+    private readonly ConcurrentDictionary<string, PendingApprovalEntry> _pendingApprovals = new(StringComparer.Ordinal);
+
+    private LanDiscoveryService? _discovery;
+    private TcpListener? _controlListener;
+    private TcpListener? _mediaListener;
+    private CancellationTokenSource? _hostCts;
+    private ActiveSessionRuntime? _activeSession;
+
+    private bool _allowScreen = true;
+    private bool _allowInput = true;
+    private bool _allowClipboard = true;
+    private bool _allowAudio = true;
+    private bool _allowFileTransfer = true;
+    private bool _autoApprovePairedDevices = true;
+    private string _sharedFolderPath = ResolveDefaultSharedFolder();
+
+    private bool _clientScreenEnabled = true;
+    private bool _clientAudioEnabled = true;
+    private bool _clientClipboardEnabled = true;
+    private int _streamMaxWidth = 1440;
+    private int _streamJpegQuality = 65;
+    private int _streamTargetFps = 16;
+
+    public PcConnectHostEngine(
+        HostIdentityStore? identityStore = null,
+        int discoveryPort = ProtocolConstants.DefaultDiscoveryPort,
+        int controlPort = ProtocolConstants.DefaultControlPort,
+        int mediaPort = ProtocolConstants.DefaultMediaPort)
+    {
+        _identity = identityStore ?? new HostIdentityStore();
+        DiscoveryPort = discoveryPort;
+        ControlPort = controlPort;
+        MediaPort = mediaPort;
+        _screenCapture = new WindowsScreenCaptureService();
+        _inputService = new WindowsInputService();
+        _audioCapture = new WindowsAudioCaptureService();
+        _clipboardService = new WindowsClipboardService();
+    }
+
+    public event EventHandler<HostStateChangedEventArgs>? StateChanged;
+
+    public bool IsRunning { get; private set; }
+    public int ControlPort { get; }
+    public int MediaPort { get; }
+    public int DiscoveryPort { get; }
+
+    public bool AllowScreenCapture
+    {
+        get => _allowScreen;
+        set
+        {
+            _allowScreen = value;
+            _ = NotifyCapabilitiesAsync();
+        }
+    }
+
+    public bool AllowInputControl
+    {
+        get => _allowInput;
+        set
+        {
+            _allowInput = value;
+            _ = NotifyCapabilitiesAsync();
+        }
+    }
+
+    public bool AllowClipboardSync
+    {
+        get => _allowClipboard;
+        set
+        {
+            _allowClipboard = value;
+            _ = NotifyCapabilitiesAsync();
+        }
+    }
+
+    public bool AllowAudioStreaming
+    {
+        get => _allowAudio;
+        set
+        {
+            _allowAudio = value;
+            _ = NotifyCapabilitiesAsync();
+        }
+    }
+
+    public bool AllowFileTransfer
+    {
+        get => _allowFileTransfer;
+        set
+        {
+            _allowFileTransfer = value;
+            _ = NotifyCapabilitiesAsync();
+        }
+    }
+
+    public bool AutoApprovePairedDevices
+    {
+        get => _autoApprovePairedDevices;
+        set
+        {
+            _autoApprovePairedDevices = value;
+            RaiseStateChanged();
+        }
+    }
+
+    public string SharedFolderPath
+    {
+        get => _sharedFolderPath;
+        set
+        {
+            if (!string.IsNullOrWhiteSpace(value) && Directory.Exists(value))
+            {
+                _sharedFolderPath = Path.GetFullPath(value);
+                RaiseStateChanged();
+            }
+        }
+    }
+
+    public Task<HostRuntimeSnapshot> GetSnapshotAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var running = IsRunning;
+        var session = _activeSession;
+        var detail = !running
+            ? "Host is offline. Click Start host to enable LAN discovery, pairing, and TLS control/media listeners."
+            : session is not null
+                ? $"Connected to {session.Info.DeviceName} ({session.Info.RemoteEndpoint})."
+                : $"Listening on TCP {ControlPort}/{MediaPort} and UDP {DiscoveryPort} for paired or pairing requests.";
+
+        return Task.FromResult(new HostRuntimeSnapshot(
+            IsAvailable: running,
+            Status: running ? "Online" : "Offline",
+            Detail: detail,
+            CheckedAt: DateTimeOffset.Now));
+    }
+
+    Task<CapabilityStatus> IHostTransportService.GetStatusAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(new CapabilityStatus(
+            IsRunning,
+            IsRunning ? $"TLS 1.2/1.3 active on :{ControlPort}/:{MediaPort}" : "Stopped"));
+    }
+
+    public HostStateChangedEventArgs GetCurrentState()
+    {
+        lock (_stateLock)
+        {
+            return new HostStateChangedEventArgs
+            {
+                IsRunning = IsRunning,
+                Status = IsRunning ? "Online" : "Offline",
+                Detail = IsRunning
+                    ? (_activeSession is not null
+                        ? $"Active session with {_activeSession.Info.DeviceName}"
+                        : $"Listening on ports {ControlPort} (TLS) / {DiscoveryPort} (LAN)")
+                    : "Host is offline. Click Start host to begin.",
+                PairingPin = _identity.GetCurrentPin(),
+                CertFingerprint = _identity.ShortFingerprint,
+                LocalIpAddresses = GetLocalIpv4Addresses(),
+                PairedDevices = _identity.GetPairedDevices(),
+                PendingRequests = _pendingApprovals.Values.Select(v => v.Request).OrderBy(r => r.RequestedAt).ToList(),
+                ActiveSession = _activeSession?.Info,
+            };
+        }
+    }
+
+    public void StartHost()
+    {
+        lock (_stateLock)
+        {
+            if (IsRunning) return;
+
+            _hostCts = new CancellationTokenSource();
+            var token = _hostCts.Token;
+            try
+            {
+                _controlListener = new TcpListener(IPAddress.Any, ControlPort);
+                _controlListener.Start();
+
+                _mediaListener = new TcpListener(IPAddress.Any, MediaPort);
+                _mediaListener.Start();
+
+                _discovery = new LanDiscoveryService(
+                    DiscoveryPort,
+                    ControlPort,
+                    MediaPort,
+                    _identity.HostId,
+                    _identity.HostName,
+                    _identity.CertSha256);
+                _discovery.Start();
+
+                IsRunning = true;
+                _ = Task.Run(() => AcceptControlLoopAsync(token), token);
+                _ = Task.Run(() => AcceptMediaLoopAsync(token), token);
+            }
+            catch
+            {
+                try { _discovery?.Dispose(); } catch { }
+                _discovery = null;
+                try { _controlListener?.Stop(); } catch { }
+                try { _mediaListener?.Stop(); } catch { }
+                _controlListener = null;
+                _mediaListener = null;
+                _hostCts.Dispose();
+                _hostCts = null;
+                IsRunning = false;
+                throw;
+            }
+        }
+
+        RaiseStateChanged();
+    }
+
+    public void StopHost()
+    {
+        lock (_stateLock)
+        {
+            if (!IsRunning) return;
+            IsRunning = false;
+
+            _hostCts?.Cancel();
+            try { _discovery?.Stop(); } catch { }
+            try { _discovery?.Dispose(); } catch { }
+            _discovery = null;
+
+            try { _controlListener?.Stop(); } catch { }
+            try { _mediaListener?.Stop(); } catch { }
+            _controlListener = null;
+            _mediaListener = null;
+
+            foreach (var entry in _pendingApprovals.Values)
+            {
+                entry.Completion.TrySetResult(false);
+            }
+            _pendingApprovals.Clear();
+
+            DisconnectActiveSessionInternal("Host stopped by user.");
+            _hostCts?.Dispose();
+            _hostCts = null;
+        }
+
+        RaiseStateChanged();
+    }
+
+    public string RotatePin()
+    {
+        var pin = _identity.RotatePin();
+        RaiseStateChanged();
+        return pin;
+    }
+
+    public Task<RequestDecisionResult> DecideAsync(
+        string requestId,
+        RequestDecision decision,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_pendingApprovals.TryRemove(requestId, out var entry))
+        {
+            RaiseStateChanged();
+            return Task.FromResult(new RequestDecisionResult(false, "Request expired or already handled."));
+        }
+
+        var accepted = decision == RequestDecision.Accept;
+        entry.Completion.TrySetResult(accepted);
+        RaiseStateChanged();
+        return Task.FromResult(new RequestDecisionResult(
+            true,
+            accepted ? $"Accepted {entry.Request.DeviceName}." : $"Rejected {entry.Request.DeviceName}."));
+    }
+
+    public void DisconnectActiveSession(string reason = "Disconnected by Windows host.")
+    {
+        lock (_stateLock)
+        {
+            DisconnectActiveSessionInternal(reason);
+        }
+        RaiseStateChanged();
+    }
+
+    public void RevokePairedDevice(string deviceId)
+    {
+        var revoked = _identity.RevokeDevice(deviceId);
+        if (revoked)
+        {
+            lock (_stateLock)
+            {
+                if (_activeSession is not null &&
+                    string.Equals(_activeSession.Info.DeviceId, deviceId, StringComparison.Ordinal))
+                {
+                    DisconnectActiveSessionInternal("Device pairing was revoked on the Windows host.");
+                }
+            }
+            RaiseStateChanged();
+        }
+    }
+
+    public async Task<(bool Succeeded, string Message)> SendFileToPhoneAsync(string filePath)
+    {
+        var session = _activeSession;
+        if (session is null || session.Cts.IsCancellationRequested)
+        {
+            return (false, "No active session connected.");
+        }
+        if (!AllowFileTransfer)
+        {
+            return (false, "File transfer is disabled on the host.");
+        }
+        if (session.MediaStream is null || session.MediaWriteLock is null)
+        {
+            return (false, "Media channel is not ready yet.");
+        }
+        if (!File.Exists(filePath))
+        {
+            return (false, "Selected file does not exist.");
+        }
+
+        var info = new FileInfo(filePath);
+        if (info.Length <= 0 || info.Length > ProtocolConstants.MaxTransferFileBytes)
+        {
+            return (false, "File must be between 1 byte and 150 MB.");
+        }
+
+        var fileId = Guid.NewGuid().ToString("N");
+        try
+        {
+            await FrameCodec.WriteJsonFrameAsync(
+                session.ControlStream,
+                new ControlEnvelope(
+                    "FILE_OFFER",
+                    FileId: fileId,
+                    FileName: info.Name,
+                    FileSize: info.Length),
+                session.ControlWriteLock,
+                session.Cts.Token).ConfigureAwait(false);
+
+            _ = Task.Run(() => StreamFileOverMediaAsync(session, fileId, filePath), session.Cts.Token);
+            return (true, $"Sending {info.Name} ({FormatBytes(info.Length)}) to phone…");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Failed to send file: {ex.Message}");
+        }
+    }
+
+    private async Task SendSharedFileListAsync(ActiveSessionRuntime session)
+    {
+        var files = AllowFileTransfer ? ListSharedFiles() : new List<SharedFileDescriptor>();
+        var folderName = Path.GetFileName(_sharedFolderPath);
+        if (string.IsNullOrWhiteSpace(folderName)) folderName = _sharedFolderPath;
+
+        await FrameCodec.WriteJsonFrameAsync(
+            session.ControlStream,
+            new ControlEnvelope(
+                "FILE_LIST_RESPONSE",
+                FolderName: folderName,
+                Files: files,
+                FileTransferAllowed: AllowFileTransfer),
+            session.ControlWriteLock,
+            session.Cts.Token).ConfigureAwait(false);
+    }
+
+    private async Task HandleFilePullAsync(ActiveSessionRuntime session, string? requestedName)
+    {
+        if (!AllowFileTransfer)
+        {
+            await FrameCodec.WriteJsonFrameAsync(
+                session.ControlStream,
+                new ControlEnvelope("FILE_ERROR", Reason: "File saving is disabled on the Windows host."),
+                session.ControlWriteLock,
+                session.Cts.Token).ConfigureAwait(false);
+            return;
+        }
+
+        var safePath = ResolveSafeSharedFile(requestedName);
+        if (safePath is null)
+        {
+            await FrameCodec.WriteJsonFrameAsync(
+                session.ControlStream,
+                new ControlEnvelope("FILE_ERROR", Reason: "Requested file is not available in the shared folder."),
+                session.ControlWriteLock,
+                session.Cts.Token).ConfigureAwait(false);
+            return;
+        }
+
+        await SendFileToPhoneAsync(safePath).ConfigureAwait(false);
+    }
+
+    private async Task StreamFileOverMediaAsync(ActiveSessionRuntime session, string fileId, string filePath)
+    {
+        var media = session.MediaStream;
+        var mediaLock = session.MediaWriteLock;
+        if (media is null || mediaLock is null) return;
+
+        var buffer = new byte[ProtocolConstants.FileChunkSizeBytes];
+        long offset = 0;
+
+        try
+        {
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            await using var fs = new FileStream(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                bufferSize: ProtocolConstants.FileChunkSizeBytes,
+                useAsync: true);
+
+            while (!session.Cts.IsCancellationRequested)
+            {
+                var read = await fs.ReadAsync(buffer, session.Cts.Token).ConfigureAwait(false);
+                if (read <= 0) break;
+
+                sha.AppendData(buffer, 0, read);
+                var payload = FrameCodec.BuildFileChunkPayload(fileId, offset, buffer.AsSpan(0, read));
+                await FrameCodec.WriteMediaFrameAsync(
+                    media,
+                    ProtocolConstants.MediaFrameFileChunk,
+                    payload,
+                    mediaLock,
+                    session.Cts.Token).ConfigureAwait(false);
+                offset += read;
+            }
+
+            var shaHex = Convert.ToHexString(sha.GetHashAndReset());
+            var donePayload = FrameCodec.BuildFileCompletePayload(fileId, shaHex);
+            await FrameCodec.WriteMediaFrameAsync(
+                media,
+                ProtocolConstants.MediaFrameFileComplete,
+                donePayload,
+                mediaLock,
+                session.Cts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Ignore stream abort if session disconnected mid-transfer.
+        }
+    }
+
+    private List<SharedFileDescriptor> ListSharedFiles()
+    {
+        try
+        {
+            var dir = new DirectoryInfo(_sharedFolderPath);
+            if (!dir.Exists) return new List<SharedFileDescriptor>();
+
+            return dir.EnumerateFiles()
+                .Where(f => !f.Attributes.HasFlag(FileAttributes.Hidden) &&
+                            !f.Attributes.HasFlag(FileAttributes.System) &&
+                            f.Length > 0 &&
+                            f.Length <= ProtocolConstants.MaxTransferFileBytes)
+                .OrderByDescending(f => f.LastWriteTimeUtc)
+                .Take(60)
+                .Select(f => new SharedFileDescriptor(
+                    f.Name,
+                    f.Length,
+                    f.LastWriteTimeUtc.ToString("O")))
+                .ToList();
+        }
+        catch
+        {
+            return new List<SharedFileDescriptor>();
+        }
+    }
+
+    private string? ResolveSafeSharedFile(string? requestedName)
+    {
+        if (string.IsNullOrWhiteSpace(requestedName)) return null;
+        var cleanName = Path.GetFileName(requestedName);
+        if (!string.Equals(cleanName, requestedName, StringComparison.Ordinal)) return null;
+
+        var root = Path.GetFullPath(_sharedFolderPath);
+        var candidate = Path.GetFullPath(Path.Combine(root, cleanName));
+        if (!candidate.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return File.Exists(candidate) ? candidate : null;
+    }
+
+    private static string ResolveDefaultSharedFolder()
+    {
+        var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        if (!string.IsNullOrWhiteSpace(desktop) && Directory.Exists(desktop)) return desktop;
+        var docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        return !string.IsNullOrWhiteSpace(docs) && Directory.Exists(docs) ? docs : AppContext.BaseDirectory;
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes < 1024) return $"{bytes} B";
+        if (bytes < 1024 * 1024) return $"{bytes / 1024.0:0.#} KB";
+        return $"{bytes / (1024.0 * 1024.0):0.#} MB";
+    }
+
+    private async Task AcceptControlLoopAsync(CancellationToken token)
+    {
+        while (!token.IsCancellationRequested && _controlListener is not null)
+        {
+            try
+            {
+                var tcpClient = await _controlListener.AcceptTcpClientAsync(token).ConfigureAwait(false);
+                _ = Task.Run(() => HandleControlClientAsync(tcpClient, token), token);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch
+            {
+                // Keep listener alive on transient accept errors.
+            }
+        }
+    }
+
+    private async Task AcceptMediaLoopAsync(CancellationToken token)
+    {
+        while (!token.IsCancellationRequested && _mediaListener is not null)
+        {
+            try
+            {
+                var tcpClient = await _mediaListener.AcceptTcpClientAsync(token).ConfigureAwait(false);
+                _ = Task.Run(() => HandleMediaClientAsync(tcpClient, token), token);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch
+            {
+                // Keep listener alive on transient accept errors.
+            }
+        }
+    }
+
+    private async Task HandleControlClientAsync(TcpClient tcpClient, CancellationToken hostToken)
+    {
+        tcpClient.NoDelay = true;
+        var remoteIp = (tcpClient.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "unknown";
+        var writeLock = new SemaphoreSlim(1, 1);
+
+        try
+        {
+            using (tcpClient)
+            await using (var ssl = new SslStream(tcpClient.GetStream(), leaveInnerStreamOpen: false))
+            {
+                await ssl.AuthenticateAsServerAsync(
+                    new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = _identity.Certificate,
+                        ClientCertificateRequired = false,
+                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                        CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
+                    },
+                    hostToken).ConfigureAwait(false);
+
+                var first = await FrameCodec.ReadJsonFrameAsync(ssl, hostToken).ConfigureAwait(false);
+                if (first is null)
+                {
+                    return;
+                }
+
+                if (string.Equals(first.Type, "PAIR_REQUEST", StringComparison.Ordinal))
+                {
+                    await HandlePairRequestAsync(ssl, writeLock, first, remoteIp, hostToken).ConfigureAwait(false);
+                    return;
+                }
+
+                if (string.Equals(first.Type, "SESSION_REQUEST", StringComparison.Ordinal))
+                {
+                    await HandleSessionClientAsync(ssl, writeLock, first, remoteIp, hostToken).ConfigureAwait(false);
+                }
+            }
+        }
+        catch
+        {
+            // Client disconnected or TLS handshake failed.
+        }
+        finally
+        {
+            writeLock.Dispose();
+        }
+    }
+
+    private async Task HandlePairRequestAsync(
+        SslStream ssl,
+        SemaphoreSlim writeLock,
+        ControlEnvelope request,
+        string remoteIp,
+        CancellationToken hostToken)
+    {
+        var deviceId = (request.DeviceId ?? string.Empty).Trim();
+        var deviceName = string.IsNullOrWhiteSpace(request.DeviceName) ? "Android Device" : request.DeviceName.Trim();
+
+        if (string.IsNullOrWhiteSpace(deviceId))
+        {
+            await FrameCodec.WriteJsonFrameAsync(
+                ssl,
+                new ControlEnvelope("PAIR_RESULT", Accepted: false, Reason: "Missing device identifier."),
+                writeLock,
+                hostToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (!_identity.TryVerifyPin(remoteIp, request.Pin, out var pinError))
+        {
+            await FrameCodec.WriteJsonFrameAsync(
+                ssl,
+                new ControlEnvelope("PAIR_RESULT", Accepted: false, Reason: pinError),
+                writeLock,
+                hostToken).ConfigureAwait(false);
+            return;
+        }
+
+        var approved = await RequestUserApprovalAsync("Pairing", deviceId, deviceName, remoteIp, hostToken)
+            .ConfigureAwait(false);
+        if (!approved)
+        {
+            await FrameCodec.WriteJsonFrameAsync(
+                ssl,
+                new ControlEnvelope("PAIR_RESULT", Accepted: false, Reason: "Pairing declined or timed out on Windows host."),
+                writeLock,
+                hostToken).ConfigureAwait(false);
+            return;
+        }
+
+        var authToken = _identity.RegisterPairedDevice(deviceId, deviceName);
+        _identity.RotatePin();
+        RaiseStateChanged();
+
+        await FrameCodec.WriteJsonFrameAsync(
+            ssl,
+            new ControlEnvelope(
+                "PAIR_RESULT",
+                Accepted: true,
+                AuthToken: authToken,
+                HostId: _identity.HostId,
+                HostName: _identity.HostName,
+                CertSha256: _identity.CertSha256,
+                MediaPort: MediaPort),
+            writeLock,
+            hostToken).ConfigureAwait(false);
+    }
+
+    private async Task HandleSessionClientAsync(
+        SslStream ssl,
+        SemaphoreSlim writeLock,
+        ControlEnvelope request,
+        string remoteIp,
+        CancellationToken hostToken)
+    {
+        if (!_identity.TryAuthenticateDevice(request.DeviceId, request.AuthToken, out var pairedDevice) || pairedDevice is null)
+        {
+            await FrameCodec.WriteJsonFrameAsync(
+                ssl,
+                new ControlEnvelope("SESSION_RESULT", Accepted: false, Reason: "Device is not paired or token was revoked."),
+                writeLock,
+                hostToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (_activeSession is not null)
+        {
+            await FrameCodec.WriteJsonFrameAsync(
+                ssl,
+                new ControlEnvelope("SESSION_RESULT", Accepted: false, Reason: "Another remote session is already active."),
+                writeLock,
+                hostToken).ConfigureAwait(false);
+            return;
+        }
+
+        bool approved;
+        if (AutoApprovePairedDevices)
+        {
+            approved = true;
+        }
+        else
+        {
+            approved = await RequestUserApprovalAsync(
+                "Session",
+                pairedDevice.DeviceId,
+                pairedDevice.DeviceName,
+                remoteIp,
+                hostToken).ConfigureAwait(false);
+        }
+
+        if (!approved)
+        {
+            await FrameCodec.WriteJsonFrameAsync(
+                ssl,
+                new ControlEnvelope("SESSION_RESULT", Accepted: false, Reason: "Session declined or timed out on Windows host."),
+                writeLock,
+                hostToken).ConfigureAwait(false);
+            return;
+        }
+
+        var sessionId = Guid.NewGuid().ToString("N");
+        var mediaToken = Convert.ToBase64String(RandomNumberGenerator.GetBytes(24));
+        var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(hostToken);
+
+        var sessionRuntime = new ActiveSessionRuntime(
+            new ActiveSessionInfo(sessionId, pairedDevice.DeviceId, pairedDevice.DeviceName, remoteIp, DateTimeOffset.UtcNow),
+            mediaToken,
+            ssl,
+            writeLock,
+            sessionCts);
+
+        lock (_stateLock)
+        {
+            if (_activeSession is not null)
+            {
+                sessionCts.Dispose();
+                return;
+            }
+            _clientScreenEnabled = true;
+            _clientAudioEnabled = true;
+            _clientClipboardEnabled = true;
+            _activeSession = sessionRuntime;
+        }
+
+        RaiseStateChanged();
+
+        try
+        {
+            await FrameCodec.WriteJsonFrameAsync(
+                ssl,
+                new ControlEnvelope(
+                    "SESSION_RESULT",
+                    Accepted: true,
+                    SessionId: sessionId,
+                    MediaToken: mediaToken,
+                    HostId: _identity.HostId,
+                    HostName: _identity.HostName,
+                    MediaPort: MediaPort,
+                    ScreenAllowed: AllowScreenCapture,
+                    InputAllowed: AllowInputControl,
+                    ClipboardAllowed: AllowClipboardSync,
+                    AudioAllowed: AllowAudioStreaming,
+                    FileTransferAllowed: AllowFileTransfer),
+                writeLock,
+                sessionCts.Token).ConfigureAwait(false);
+
+            StartActiveCapturePipelines(sessionRuntime);
+
+            while (!sessionCts.Token.IsCancellationRequested)
+            {
+                var msg = await FrameCodec.ReadJsonFrameAsync(ssl, sessionCts.Token).ConfigureAwait(false);
+                if (msg is null)
+                {
+                    break;
+                }
+
+                switch (msg.Type)
+                {
+                    case "MOUSE_EVENT":
+                        if (AllowInputControl) _inputService.HandleMouse(msg);
+                        break;
+                    case "KEY_EVENT":
+                        if (AllowInputControl) _inputService.HandleKeyboard(msg);
+                        break;
+                    case "CLIPBOARD_SET":
+                        if (AllowClipboardSync && _clientClipboardEnabled && !string.IsNullOrEmpty(msg.ClipboardText))
+                        {
+                            _clipboardService.ApplyRemoteClipboard(msg.ClipboardText);
+                        }
+                        break;
+                    case "PING":
+                        await FrameCodec.WriteJsonFrameAsync(
+                            ssl,
+                            new ControlEnvelope("PONG", Timestamp: msg.Timestamp),
+                            writeLock,
+                            sessionCts.Token).ConfigureAwait(false);
+                        break;
+                    case "STREAM_PREFS":
+                        if (msg.MaxWidth.HasValue) _streamMaxWidth = Math.Clamp(msg.MaxWidth.Value, 640, 1920);
+                        if (msg.JpegQuality.HasValue) _streamJpegQuality = Math.Clamp(msg.JpegQuality.Value, 35, 90);
+                        if (msg.TargetFps.HasValue) _streamTargetFps = Math.Clamp(msg.TargetFps.Value, 4, 30);
+                        if (msg.ScreenEnabled.HasValue) _clientScreenEnabled = msg.ScreenEnabled.Value;
+                        if (msg.AudioEnabled.HasValue) _clientAudioEnabled = msg.AudioEnabled.Value;
+                        if (msg.ClipboardEnabled.HasValue) _clientClipboardEnabled = msg.ClipboardEnabled.Value;
+                        break;
+                    case "FILE_LIST_REQUEST":
+                        await SendSharedFileListAsync(sessionRuntime).ConfigureAwait(false);
+                        break;
+                    case "FILE_PULL_REQUEST":
+                        await HandleFilePullAsync(sessionRuntime, msg.FileName).ConfigureAwait(false);
+                        break;
+                    case "DISCONNECT":
+                        sessionCts.Cancel();
+                        break;
+                }
+            }
+        }
+        catch
+        {
+            // Session ended or connection closed.
+        }
+        finally
+        {
+            lock (_stateLock)
+            {
+                if (ReferenceEquals(_activeSession, sessionRuntime))
+                {
+                    DisconnectActiveSessionInternal("Client disconnected.");
+                }
+            }
+            RaiseStateChanged();
+        }
+    }
+
+    private async Task HandleMediaClientAsync(TcpClient tcpClient, CancellationToken hostToken)
+    {
+        tcpClient.NoDelay = true;
+        var mediaWriteLock = new SemaphoreSlim(1, 1);
+
+        try
+        {
+            using (tcpClient)
+            await using (var ssl = new SslStream(tcpClient.GetStream(), leaveInnerStreamOpen: false))
+            {
+                await ssl.AuthenticateAsServerAsync(
+                    new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = _identity.Certificate,
+                        ClientCertificateRequired = false,
+                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                        CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
+                    },
+                    hostToken).ConfigureAwait(false);
+
+                var auth = await FrameCodec.ReadJsonFrameAsync(ssl, hostToken).ConfigureAwait(false);
+                if (auth is null || !string.Equals(auth.Type, "MEDIA_AUTH", StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                var session = _activeSession;
+                if (session is null ||
+                    !string.Equals(session.Info.SessionId, auth.SessionId, StringComparison.Ordinal) ||
+                    !FixedTimeEquals(session.MediaToken, auth.MediaToken))
+                {
+                    return;
+                }
+
+                session.AttachMedia(ssl, mediaWriteLock);
+                var token = session.Cts.Token;
+
+                while (!token.IsCancellationRequested)
+                {
+                    if (AllowScreenCapture && _clientScreenEnabled)
+                    {
+                        var frame = _screenCapture.CaptureFrame(_streamMaxWidth, _streamJpegQuality);
+                        if (frame is not null)
+                        {
+                            var payload = FrameCodec.BuildScreenPayload(frame.Width, frame.Height, frame.JpegBytes);
+                            await FrameCodec.WriteMediaFrameAsync(
+                                ssl,
+                                ProtocolConstants.MediaFrameScreenJpeg,
+                                payload,
+                                mediaWriteLock,
+                                token).ConfigureAwait(false);
+                        }
+                    }
+
+                    var frameDelayMs = (AllowScreenCapture && _clientScreenEnabled)
+                        ? Math.Max(33, 1000 / Math.Clamp(_streamTargetFps, 4, 30))
+                        : 250;
+                    await Task.Delay(frameDelayMs, token).ConfigureAwait(false);
+                }
+            }
+        }
+        catch
+        {
+            // Media stream ended.
+        }
+        finally
+        {
+            mediaWriteLock.Dispose();
+        }
+    }
+
+    private void StartActiveCapturePipelines(ActiveSessionRuntime session)
+    {
+        _clipboardService.Start(text =>
+        {
+            if (!AllowClipboardSync || !_clientClipboardEnabled || session.Cts.IsCancellationRequested) return;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await FrameCodec.WriteJsonFrameAsync(
+                        session.ControlStream,
+                        new ControlEnvelope("CLIPBOARD_SET", ClipboardText: text),
+                        session.ControlWriteLock,
+                        session.Cts.Token).ConfigureAwait(false);
+                }
+                catch { }
+            });
+        });
+
+        _audioCapture.Start((sampleRate, channels, pcm16) =>
+        {
+            if (!AllowAudioStreaming || !_clientAudioEnabled || session.Cts.IsCancellationRequested) return;
+            var media = session.MediaStream;
+            var mediaLock = session.MediaWriteLock;
+            if (media is null || mediaLock is null) return;
+
+            var payload = FrameCodec.BuildAudioPayload(sampleRate, channels, 16, pcm16);
+            try
+            {
+                FrameCodec.WriteMediaFrameAsync(
+                    media,
+                    ProtocolConstants.MediaFrameAudioPcm16,
+                    payload,
+                    mediaLock,
+                    session.Cts.Token).GetAwaiter().GetResult();
+            }
+            catch { }
+        });
+    }
+
+    private void DisconnectActiveSessionInternal(string reason)
+    {
+        var session = _activeSession;
+        _activeSession = null;
+        if (session is null)
+        {
+            return;
+        }
+
+        _audioCapture.Stop();
+        _clipboardService.Stop();
+        try
+        {
+            FrameCodec.WriteJsonFrameAsync(
+                session.ControlStream,
+                new ControlEnvelope("DISCONNECT", Reason: reason),
+                session.ControlWriteLock,
+                CancellationToken.None).Wait(250);
+        }
+        catch { }
+
+        try { session.Cts.Cancel(); } catch { }
+        try { session.Cts.Dispose(); } catch { }
+    }
+
+    private async Task NotifyCapabilitiesAsync()
+    {
+        var session = _activeSession;
+        if (session is null || session.Cts.IsCancellationRequested) return;
+
+        try
+        {
+            await FrameCodec.WriteJsonFrameAsync(
+                session.ControlStream,
+                new ControlEnvelope(
+                    "CAPABILITIES_UPDATE",
+                    ScreenAllowed: AllowScreenCapture,
+                    InputAllowed: AllowInputControl,
+                    ClipboardAllowed: AllowClipboardSync,
+                    AudioAllowed: AllowAudioStreaming,
+                    FileTransferAllowed: AllowFileTransfer),
+                session.ControlWriteLock,
+                session.Cts.Token).ConfigureAwait(false);
+        }
+        catch { }
+    }
+
+    private async Task<bool> RequestUserApprovalAsync(
+        string kind,
+        string deviceId,
+        string deviceName,
+        string remoteIp,
+        CancellationToken hostToken)
+    {
+        var requestId = Guid.NewGuid().ToString("N");
+        var entry = new PendingApprovalEntry(
+            new PendingAccessRequest(requestId, kind, deviceId, deviceName, remoteIp, DateTimeOffset.Now),
+            new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously));
+
+        _pendingApprovals[requestId] = entry;
+        RaiseStateChanged();
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(hostToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(60));
+        using var reg = timeoutCts.Token.Register(() =>
+        {
+            _pendingApprovals.TryRemove(requestId, out _);
+            entry.Completion.TrySetResult(false);
+            RaiseStateChanged();
+        });
+
+        try
+        {
+            return await entry.Completion.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            _pendingApprovals.TryRemove(requestId, out _);
+            RaiseStateChanged();
+        }
+    }
+
+    private void RaiseStateChanged()
+    {
+        StateChanged?.Invoke(this, GetCurrentState());
+    }
+
+    private static bool FixedTimeEquals(string expected, string? actual)
+    {
+        if (actual is null) return false;
+        var a = Encoding.UTF8.GetBytes(expected);
+        var b = Encoding.UTF8.GetBytes(actual);
+        return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+    }
+
+    private static IReadOnlyList<string> GetLocalIpv4Addresses()
+    {
+        var results = new List<string>();
+        foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (ni.OperationalStatus != OperationalStatus.Up ||
+                ni.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+            {
+                continue;
+            }
+
+            foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+            {
+                if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    results.Add(ua.Address.ToString());
+                }
+            }
+        }
+        return results;
+    }
+
+    public void Dispose() => StopHost();
+
+    private sealed record PendingApprovalEntry(
+        PendingAccessRequest Request,
+        TaskCompletionSource<bool> Completion);
+
+    private sealed class ActiveSessionRuntime
+    {
+        public ActiveSessionRuntime(
+            ActiveSessionInfo info,
+            string mediaToken,
+            SslStream controlStream,
+            SemaphoreSlim controlWriteLock,
+            CancellationTokenSource cts)
+        {
+            Info = info;
+            MediaToken = mediaToken;
+            ControlStream = controlStream;
+            ControlWriteLock = controlWriteLock;
+            Cts = cts;
+        }
+
+        public ActiveSessionInfo Info { get; }
+        public string MediaToken { get; }
+        public SslStream ControlStream { get; }
+        public SemaphoreSlim ControlWriteLock { get; }
+        public CancellationTokenSource Cts { get; }
+        public SslStream? MediaStream { get; private set; }
+        public SemaphoreSlim? MediaWriteLock { get; private set; }
+
+        public void AttachMedia(SslStream mediaStream, SemaphoreSlim mediaWriteLock)
+        {
+            MediaStream = mediaStream;
+            MediaWriteLock = mediaWriteLock;
+        }
+    }
+}
