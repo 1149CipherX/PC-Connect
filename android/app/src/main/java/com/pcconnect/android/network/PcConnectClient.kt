@@ -1,5 +1,6 @@
 package com.pcconnect.android.network
 
+import android.bluetooth.BluetoothSocket
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
@@ -11,6 +12,7 @@ import com.pcconnect.android.data.PhoneFileStore
 import com.pcconnect.android.data.SavedPhoneFile
 import com.pcconnect.android.data.StreamQualityPreset
 import com.pcconnect.android.model.PcHost
+import com.pcconnect.android.model.TransportKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -88,6 +90,7 @@ data class LiveSessionSnapshot(
     val hostId: String? = null,
     val hostName: String? = null,
     val statusMessage: String = "Not connected",
+    val isBluetoothTransport: Boolean = false,
     val frameWidth: Int = 0,
     val frameHeight: Int = 0,
     val fps: Int = 0,
@@ -105,12 +108,12 @@ data class LiveSessionSnapshot(
 )
 
 /**
- * Handles TLS pairing, authenticated remote session control, JPEG desktop streaming,
- * Win32 input forwarding, clipboard sync, PCM16 audio playback, battery-saver prefs,
- * and verified file transfer from PC to phone Downloads.
+ * Handles Wi-Fi TLS and Bluetooth RFCOMM pairing, authenticated remote session control,
+ * desktop streaming, Win32 input forwarding, clipboard sync, audio playback, and file saving.
  */
 class PcConnectClient(
     private val phoneFileStore: PhoneFileStore? = null,
+    private val bluetoothConnector: ((String) -> BluetoothSocket)? = null,
     private val onRemoteClipboard: (String) -> Unit,
 ) {
     private val _sessionState = MutableStateFlow(LiveSessionSnapshot())
@@ -124,6 +127,8 @@ class PcConnectClient(
     private var sessionScope: CoroutineScope? = null
     private var controlSocket: SSLSocket? = null
     private var mediaSocket: SSLSocket? = null
+    private var bluetoothSocket: BluetoothSocket? = null
+    private var isBluetoothSession: Boolean = false
     private var controlOut: OutputStream? = null
     private var audioTrack: AudioTrack? = null
     private var audioSampleRate: Int = 0
@@ -134,6 +139,10 @@ class PcConnectClient(
         deviceId: String,
         pin: String,
     ): PairOutcome = withContext(Dispatchers.IO) {
+        if (host.transport == TransportKind.BLUETOOTH) {
+            return@withContext pairBluetoothHost(host, deviceId, pin)
+        }
+
         val observedCert = AtomicReference<String?>(null)
         var socket: SSLSocket? = null
         try {
@@ -194,7 +203,70 @@ class PcConnectClient(
         }
     }
 
+    private fun pairBluetoothHost(host: PcHost, deviceId: String, pin: String): PairOutcome {
+        val btAddr = host.bluetoothAddress
+            ?: return PairOutcome.Failed("Missing Bluetooth address for ${host.name}.")
+        val connector = bluetoothConnector
+            ?: return PairOutcome.Failed("Bluetooth transport is unavailable.")
+        var btSocket: BluetoothSocket? = null
+        return try {
+            btSocket = connector(btAddr)
+            val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Device" }
+            val request = JSONObject()
+                .put("type", "PAIR_REQUEST")
+                .put("deviceId", deviceId)
+                .put("deviceName", deviceName)
+                .put("pin", pin.trim())
+            ProtocolCodec.writeTaggedControlFrame(btSocket.outputStream, request)
+
+            val packet = ProtocolCodec.readMediaFrame(btSocket.inputStream)
+            val response = (packet as? ProtocolCodec.MediaPacket.ControlJson)?.json
+                ?: return PairOutcome.Failed("PC closed Bluetooth connection during pairing.")
+
+            if (!response.optBoolean("accepted", false)) {
+                return PairOutcome.Failed(response.optString("reason", "Pairing was rejected."))
+            }
+
+            val authToken = response.optString("authToken").trim()
+            val hostId = response.optString("hostId").trim()
+            val hostName = response.optString("hostName").trim().ifBlank { host.name }
+            val certSha256 = response.optString("certSha256").trim().uppercase()
+            val mediaPort = response.optInt("mediaPort", host.mediaPort)
+            if (authToken.isBlank() || hostId.isBlank()) {
+                return PairOutcome.Failed("PC returned incomplete pairing credentials.")
+            }
+
+            PairOutcome.Paired(hostId, hostName, certSha256, authToken, mediaPort)
+        } catch (ex: Exception) {
+            PairOutcome.Failed(
+                "Bluetooth pairing failed: ${ex.message ?: "confirm Windows Host is Online and paired in Windows Bluetooth settings."}",
+            )
+        } finally {
+            try { btSocket?.close() } catch (_: Exception) { }
+        }
+    }
+
     suspend fun runConnectionDiagnostic(host: PcHost): DiagnosticOutcome = withContext(Dispatchers.IO) {
+        if (host.transport == TransportKind.BLUETOOTH) {
+            val btAddr = host.bluetoothAddress
+                ?: return@withContext DiagnosticOutcome.Unreachable("Missing Bluetooth address.")
+            val connector = bluetoothConnector
+                ?: return@withContext DiagnosticOutcome.Unreachable("Bluetooth transport unavailable.")
+            var bt: BluetoothSocket? = null
+            return@withContext try {
+                bt = connector(btAddr)
+                DiagnosticOutcome.Healthy(
+                    "Bluetooth RFCOMM service on ${host.name} ($btAddr) is reachable and ready.",
+                )
+            } catch (ex: Exception) {
+                DiagnosticOutcome.Unreachable(
+                    "Bluetooth RFCOMM unreachable on ${host.name}: ${ex.message ?: "make sure Windows Host is Online and Bluetooth is enabled on both devices."}",
+                )
+            } finally {
+                try { bt?.close() } catch (_: Exception) { }
+            }
+        }
+
         val observedCert = AtomicReference<String?>(null)
         var socket: SSLSocket? = null
         try {
@@ -233,6 +305,8 @@ class PcConnectClient(
     private fun formatNetworkError(ex: Exception, host: PcHost): String {
         val msg = ex.message.orEmpty()
         return when {
+            host.transport == TransportKind.BLUETOOTH ->
+                "Bluetooth connection failed for ${host.name}: ${ex.message ?: "confirm Windows Host is Online and Bluetooth is paired."}"
             ex is CertificateException || msg.contains("fingerprint mismatch", ignoreCase = true) ->
                 "Host TLS certificate changed or does not match. Re-pair with the 6-digit PIN."
             ex is ConnectException || msg.contains("ECONNREFUSED", ignoreCase = true) ->
@@ -250,9 +324,7 @@ class PcConnectClient(
         deviceId: String,
         qualityPreset: StreamQualityPreset = StreamQualityPreset.BALANCED,
     ) {
-        val certSha = host.certSha256
-        val authToken = host.authToken
-        if (certSha.isNullOrBlank() || authToken.isNullOrBlank()) {
+        if (!host.isPaired) {
             _sessionState.value = _sessionState.value.copy(
                 state = ConnectionState.ERROR,
                 hostId = host.id,
@@ -262,6 +334,13 @@ class PcConnectClient(
             return
         }
 
+        if (host.transport == TransportKind.BLUETOOTH) {
+            connectBluetooth(host, deviceId, qualityPreset)
+            return
+        }
+
+        val certSha = host.certSha256!!
+        val authToken = host.authToken!!
         val initialScreenPaused = _sessionState.value.isScreenSharePaused
         val initialAudioEnabled = _sessionState.value.isAudioStreamingEnabled
         val initialClipboardEnabled = _sessionState.value.isClipboardSyncEnabled
@@ -284,12 +363,13 @@ class PcConnectClient(
                     connect(InetSocketAddress(host.address, host.effectiveControlPort()), 8_000)
                     startHandshake()
                 }
+                isBluetoothSession = false
                 controlSocket = ctrl
                 controlOut = ctrl.outputStream
 
                 _sessionState.value = _sessionState.value.copy(
                     state = ConnectionState.AWAITING_HOST_APPROVAL,
-                    statusMessage = "Waiting for Accept approval on ${host.name}…",
+                    statusMessage = "Authorizing with ${host.name}…",
                 )
 
                 val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Device" }
@@ -338,6 +418,7 @@ class PcConnectClient(
                     state = ConnectionState.CONNECTED,
                     hostId = host.id,
                     hostName = host.name,
+                    isBluetoothTransport = false,
                     statusMessage = "Connected to ${host.name}",
                     capabilities = caps,
                     isScreenSharePaused = initialScreenPaused,
@@ -367,17 +448,132 @@ class PcConnectClient(
         }
     }
 
+    private fun connectBluetooth(host: PcHost, deviceId: String, qualityPreset: StreamQualityPreset) {
+        val btAddr = host.bluetoothAddress!!
+        val authToken = host.authToken!!
+        val connector = bluetoothConnector
+        if (connector == null) {
+            _sessionState.value = _sessionState.value.copy(
+                state = ConnectionState.ERROR,
+                hostId = host.id,
+                hostName = host.name,
+                statusMessage = "Bluetooth transport is unavailable on this device.",
+            )
+            return
+        }
+
+        disconnectInternal(
+            newState = ConnectionState.CONNECTING,
+            message = "Connecting via Bluetooth to ${host.name}…",
+            host = host,
+        )
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        sessionScope = scope
+
+        scope.launch {
+            try {
+                val bt = connector(btAddr)
+                isBluetoothSession = true
+                bluetoothSocket = bt
+                controlOut = bt.outputStream
+
+                _sessionState.value = _sessionState.value.copy(
+                    state = ConnectionState.AWAITING_HOST_APPROVAL,
+                    isBluetoothTransport = true,
+                    statusMessage = "Authorizing via Bluetooth with ${host.name}…",
+                )
+
+                val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Device" }
+                val req = JSONObject()
+                    .put("type", "SESSION_REQUEST")
+                    .put("deviceId", deviceId)
+                    .put("deviceName", deviceName)
+                    .put("authToken", authToken)
+                sendControl(req)
+
+                val respPacket = ProtocolCodec.readMediaFrame(bt.inputStream)
+                val resp = (respPacket as? ProtocolCodec.MediaPacket.ControlJson)?.json
+                    ?: throw IllegalStateException("Host closed the Bluetooth connection.")
+
+                if (!resp.optBoolean("accepted", false)) {
+                    val reason = resp.optString("reason", "Session declined by host.")
+                    disconnectInternal(ConnectionState.ERROR, reason, host)
+                    return@launch
+                }
+
+                val caps = SessionCapabilities(
+                    screenAllowed = resp.optBoolean("screenAllowed", true),
+                    inputAllowed = resp.optBoolean("inputAllowed", true),
+                    clipboardAllowed = resp.optBoolean("clipboardAllowed", true),
+                    audioAllowed = false,
+                    fileTransferAllowed = resp.optBoolean("fileTransferAllowed", true),
+                )
+
+                // Default to Control-Only ("Don't screen-share") over Bluetooth for crisp responsiveness.
+                _sessionState.value = _sessionState.value.copy(
+                    state = ConnectionState.CONNECTED,
+                    hostId = host.id,
+                    hostName = host.name,
+                    isBluetoothTransport = true,
+                    statusMessage = "Bluetooth connected to ${host.name}",
+                    capabilities = caps,
+                    isScreenSharePaused = true,
+                    isAudioStreamingEnabled = false,
+                    isClipboardSyncEnabled = true,
+                )
+
+                sendPowerAndStreamPrefs(qualityPreset)
+                requestSharedFiles()
+
+                val btReader: Job = launch { readBluetoothLoop(bt, host) }
+                val heartbeat: Job = launch { heartbeatLoop() }
+                btReader.join()
+                heartbeat.cancel()
+            } catch (ex: Exception) {
+                if (scope.isActive) {
+                    disconnectInternal(
+                        ConnectionState.ERROR,
+                        formatNetworkError(ex, host),
+                        host,
+                    )
+                }
+            }
+        }
+    }
+
     fun disconnect() {
         val out = controlOut
-        sessionScope?.launch(Dispatchers.IO) {
+        val btMode = isBluetoothSession
+        val ctrl = controlSocket
+        val media = mediaSocket
+        val bt = bluetoothSocket
+        val oldScope = sessionScope
+        sessionScope = null
+        controlSocket = null
+        mediaSocket = null
+        bluetoothSocket = null
+        isBluetoothSession = false
+        controlOut = null
+
+        CoroutineScope(Dispatchers.IO).launch {
             if (out != null) {
                 try {
                     synchronized(controlWriteLock) {
-                        ProtocolCodec.writeJsonFrame(out, JSONObject().put("type", "DISCONNECT"))
+                        val payload = JSONObject().apply { put("type", "DISCONNECT") }
+                        if (btMode) {
+                            ProtocolCodec.writeTaggedControlFrame(out, payload)
+                        } else {
+                            ProtocolCodec.writeJsonFrame(out, payload)
+                        }
                     }
                 } catch (_: Exception) {
                 }
             }
+            try { ctrl?.close() } catch (_: Exception) { }
+            try { media?.close() } catch (_: Exception) { }
+            try { bt?.close() } catch (_: Exception) { }
+            oldScope?.cancel()
         }
         disconnectInternal(ConnectionState.DISCONNECTED, "Disconnected", null)
     }
@@ -394,8 +590,9 @@ class PcConnectClient(
     }
 
     fun setAudioStreamingEnabled(enabled: Boolean, qualityPreset: StreamQualityPreset) {
-        _sessionState.value = _sessionState.value.copy(isAudioStreamingEnabled = enabled)
-        if (!enabled) {
+        val effectiveAudio = if (_sessionState.value.isBluetoothTransport) false else enabled
+        _sessionState.value = _sessionState.value.copy(isAudioStreamingEnabled = effectiveAudio)
+        if (!effectiveAudio) {
             releaseAudioTrack()
         }
         sendPowerAndStreamPrefs(qualityPreset)
@@ -409,7 +606,11 @@ class PcConnectClient(
     fun setBatterySaverMode(enabled: Boolean, qualityPreset: StreamQualityPreset) {
         _sessionState.value = _sessionState.value.copy(
             isBatterySaverMode = enabled,
-            isAudioStreamingEnabled = if (enabled) false else _sessionState.value.isAudioStreamingEnabled,
+            isAudioStreamingEnabled = if (enabled || _sessionState.value.isBluetoothTransport) {
+                false
+            } else {
+                _sessionState.value.isAudioStreamingEnabled
+            },
         )
         if (enabled) {
             releaseAudioTrack()
@@ -423,11 +624,11 @@ class PcConnectClient(
         val effective = if (snap.isBatterySaverMode) StreamQualityPreset.BATTERY_SAVER else preset
         val json = JSONObject().apply {
             put("type", "STREAM_PREFS")
-            put("maxWidth", effective.maxWidth)
-            put("jpegQuality", effective.jpegQuality)
-            put("targetFps", effective.targetFps)
+            put("maxWidth", if (snap.isBluetoothTransport) 800 else effective.maxWidth)
+            put("jpegQuality", if (snap.isBluetoothTransport) 42 else effective.jpegQuality)
+            put("targetFps", if (snap.isBluetoothTransport) 4 else effective.targetFps)
             put("screenEnabled", !snap.isScreenSharePaused)
-            put("audioEnabled", snap.isAudioStreamingEnabled)
+            put("audioEnabled", !snap.isBluetoothTransport && snap.isAudioStreamingEnabled)
             put("clipboardEnabled", snap.isClipboardSyncEnabled)
         }
         postControl(json)
@@ -512,7 +713,11 @@ class PcConnectClient(
     private fun sendControl(json: JSONObject) {
         val out = controlOut ?: return
         synchronized(controlWriteLock) {
-            ProtocolCodec.writeJsonFrame(out, json)
+            if (isBluetoothSession) {
+                ProtocolCodec.writeTaggedControlFrame(out, json)
+            } else {
+                ProtocolCodec.writeJsonFrame(out, json)
+            }
         }
     }
 
@@ -527,7 +732,10 @@ class PcConnectClient(
             } catch (_: Exception) {
                 break
             }
-            val interval = if (_sessionState.value.isBatterySaverMode || _sessionState.value.isScreenSharePaused) {
+            val interval = if (_sessionState.value.isBatterySaverMode ||
+                _sessionState.value.isScreenSharePaused ||
+                _sessionState.value.isBluetoothTransport
+            ) {
                 8_000L
             } else {
                 3_000L
@@ -540,89 +748,7 @@ class PcConnectClient(
         try {
             while (sessionScope?.isActive == true) {
                 val msg = ProtocolCodec.readJsonFrame(ctrl.inputStream) ?: break
-                when (msg.optString("type")) {
-                    "CAPABILITIES_UPDATE" -> {
-                        _sessionState.value = _sessionState.value.copy(
-                            capabilities = SessionCapabilities(
-                                screenAllowed = msg.optBoolean("screenAllowed", true),
-                                inputAllowed = msg.optBoolean("inputAllowed", true),
-                                clipboardAllowed = msg.optBoolean("clipboardAllowed", true),
-                                audioAllowed = msg.optBoolean("audioAllowed", true),
-                                fileTransferAllowed = msg.optBoolean("fileTransferAllowed", true),
-                            ),
-                        )
-                    }
-                    "CLIPBOARD_SET" -> {
-                        val text = msg.optString("clipboardText")
-                        if (text.isNotEmpty() &&
-                            _sessionState.value.capabilities.clipboardAllowed &&
-                            _sessionState.value.isClipboardSyncEnabled
-                        ) {
-                            onRemoteClipboard(text)
-                        }
-                    }
-                    "PONG" -> {
-                        val sentAt = msg.optLong("timestamp", 0L)
-                        if (sentAt > 0L) {
-                            val rtt = (System.currentTimeMillis() - sentAt).coerceIn(1L, 9999L).toInt()
-                            _sessionState.value = _sessionState.value.copy(latencyMs = rtt)
-                        }
-                    }
-                    "FILE_LIST_RESPONSE" -> {
-                        val folderName = msg.optString("folderName", "")
-                        val arr = msg.optJSONArray("files")
-                        val list = buildList {
-                            if (arr != null) {
-                                for (i in 0 until arr.length()) {
-                                    val obj = arr.optJSONObject(i) ?: continue
-                                    val name = obj.optString("name").takeIf(String::isNotBlank) ?: continue
-                                    add(
-                                        RemoteFileItem(
-                                            name = name,
-                                            sizeBytes = obj.optLong("sizeBytes", 0L),
-                                            modifiedIso = obj.optString("modifiedIso", ""),
-                                        ),
-                                    )
-                                }
-                            }
-                        }
-                        _sessionState.value = _sessionState.value.copy(
-                            sharedFolderName = folderName,
-                            sharedFiles = list,
-                        )
-                    }
-                    "FILE_OFFER" -> {
-                        val store = phoneFileStore ?: continue
-                        val fileId = msg.optString("fileId").takeIf(String::isNotBlank) ?: continue
-                        val fileName = msg.optString("fileName").takeIf(String::isNotBlank) ?: continue
-                        val fileSize = msg.optLong("fileSize", 0L)
-                        val temp = store.tempCacheFile(fileId)
-                        if (temp.exists()) temp.delete()
-                        incomingTransfers[fileId] = IncomingFileTransfer(
-                            fileId = fileId,
-                            fileName = fileName,
-                            totalBytes = fileSize,
-                            tempFile = temp,
-                            stream = FileOutputStream(temp),
-                        )
-                        _sessionState.value = _sessionState.value.copy(
-                            activeTransfer = FileTransferProgress(fileId, fileName, 0L, fileSize),
-                            lastFileMessage = "Downloading $fileName…",
-                        )
-                    }
-                    "FILE_ERROR" -> {
-                        val reason = msg.optString("reason", "File transfer failed.")
-                        _sessionState.value = _sessionState.value.copy(
-                            activeTransfer = null,
-                            lastFileMessage = reason,
-                        )
-                    }
-                    "DISCONNECT" -> {
-                        val reason = msg.optString("reason", "Session ended by Windows host.")
-                        disconnectInternal(ConnectionState.DISCONNECTED, reason, host)
-                        return
-                    }
-                }
+                if (!handleControlMessage(msg, host)) return
             }
         } catch (_: Exception) {
         }
@@ -632,100 +758,199 @@ class PcConnectClient(
     }
 
     private fun readMediaLoop(media: SSLSocket) {
-        var windowStart = System.currentTimeMillis()
-        var frameCount = 0
+        val stats = FpsTracker()
         try {
             while (sessionScope?.isActive == true) {
                 val packet = ProtocolCodec.readMediaFrame(media.inputStream) ?: break
-                when (packet) {
-                    is ProtocolCodec.MediaPacket.ScreenFrame -> {
-                        if (_sessionState.value.isScreenSharePaused) continue
-                        val bmp = BitmapFactory.decodeByteArray(packet.jpegBytes, 0, packet.jpegBytes.size)
-                        if (bmp != null) {
-                            _latestFrame.value = bmp
-                            frameCount++
-                            val now = System.currentTimeMillis()
-                            val elapsed = now - windowStart
-                            val nextFps = if (elapsed >= 1000L) {
-                                val computed = ((frameCount * 1000L) / elapsed).toInt()
-                                frameCount = 0
-                                windowStart = now
-                                computed
-                            } else {
-                                _sessionState.value.fps
-                            }
+                handleMediaPacket(packet, stats)
+            }
+        } catch (_: Exception) {
+        }
+    }
 
-                            if (_sessionState.value.frameWidth != packet.width ||
-                                _sessionState.value.frameHeight != packet.height ||
-                                _sessionState.value.fps != nextFps
-                            ) {
-                                _sessionState.value = _sessionState.value.copy(
-                                    frameWidth = packet.width,
-                                    frameHeight = packet.height,
-                                    fps = nextFps,
-                                )
-                            }
-                        }
-                    }
-                    is ProtocolCodec.MediaPacket.AudioChunk -> {
-                        if (_sessionState.value.isAudioStreamingEnabled &&
-                            _sessionState.value.capabilities.audioAllowed
-                        ) {
-                            playAudioChunk(packet)
-                        }
-                    }
-                    is ProtocolCodec.MediaPacket.FileChunk -> {
-                        val transfer = incomingTransfers[packet.fileId] ?: continue
-                        transfer.stream.write(packet.data)
-                        transfer.receivedBytes += packet.data.size
-                        _sessionState.value = _sessionState.value.copy(
-                            activeTransfer = FileTransferProgress(
-                                fileId = transfer.fileId,
-                                fileName = transfer.fileName,
-                                receivedBytes = transfer.receivedBytes,
-                                totalBytes = transfer.totalBytes,
-                            ),
-                        )
-                    }
-                    is ProtocolCodec.MediaPacket.FileComplete -> {
-                        val transfer = incomingTransfers.remove(packet.fileId) ?: continue
-                        try {
-                            transfer.stream.flush()
-                            transfer.stream.close()
-                            val actualSha = AndroidPhoneFileStore.sha256Hex(transfer.tempFile)
-                            if (actualSha != packet.sha256Hex) {
-                                transfer.tempFile.delete()
-                                _sessionState.value = _sessionState.value.copy(
-                                    activeTransfer = null,
-                                    lastFileMessage = "Checksum mismatch while saving ${transfer.fileName}.",
-                                )
-                            } else {
-                                val saved = phoneFileStore?.commitToDownloads(transfer.tempFile, transfer.fileName)
-                                val updatedList = if (saved != null) {
-                                    listOf(saved) + _sessionState.value.savedFiles.take(19)
-                                } else {
-                                    _sessionState.value.savedFiles
-                                }
-                                _sessionState.value = _sessionState.value.copy(
-                                    activeTransfer = null,
-                                    savedFiles = updatedList,
-                                    lastFileMessage = saved?.let {
-                                        "Saved ${it.name} to ${it.locationLabel}"
-                                    } ?: "File received.",
-                                )
-                            }
-                        } catch (ex: Exception) {
-                            try { transfer.stream.close() } catch (_: Exception) { }
-                            transfer.tempFile.delete()
-                            _sessionState.value = _sessionState.value.copy(
-                                activeTransfer = null,
-                                lastFileMessage = "Could not save ${transfer.fileName}: ${ex.message}",
+    private fun readBluetoothLoop(bt: BluetoothSocket, host: PcHost) {
+        val stats = FpsTracker()
+        try {
+            while (sessionScope?.isActive == true) {
+                val packet = ProtocolCodec.readMediaFrame(bt.inputStream) ?: break
+                if (packet is ProtocolCodec.MediaPacket.ControlJson) {
+                    if (!handleControlMessage(packet.json, host)) return
+                } else {
+                    handleMediaPacket(packet, stats)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (_sessionState.value.state == ConnectionState.CONNECTED) {
+            disconnectInternal(ConnectionState.DISCONNECTED, "Bluetooth disconnected from ${host.name}", host)
+        }
+    }
+
+    private fun handleControlMessage(msg: JSONObject, host: PcHost): Boolean {
+        when (msg.optString("type")) {
+            "CAPABILITIES_UPDATE" -> {
+                _sessionState.value = _sessionState.value.copy(
+                    capabilities = SessionCapabilities(
+                        screenAllowed = msg.optBoolean("screenAllowed", true),
+                        inputAllowed = msg.optBoolean("inputAllowed", true),
+                        clipboardAllowed = msg.optBoolean("clipboardAllowed", true),
+                        audioAllowed = msg.optBoolean("audioAllowed", true),
+                        fileTransferAllowed = msg.optBoolean("fileTransferAllowed", true),
+                    ),
+                )
+            }
+            "CLIPBOARD_SET" -> {
+                val text = msg.optString("clipboardText")
+                if (text.isNotEmpty() &&
+                    _sessionState.value.capabilities.clipboardAllowed &&
+                    _sessionState.value.isClipboardSyncEnabled
+                ) {
+                    onRemoteClipboard(text)
+                }
+            }
+            "PONG" -> {
+                val sentAt = msg.optLong("timestamp", 0L)
+                if (sentAt > 0L) {
+                    val rtt = (System.currentTimeMillis() - sentAt).coerceIn(1L, 9999L).toInt()
+                    _sessionState.value = _sessionState.value.copy(latencyMs = rtt)
+                }
+            }
+            "FILE_LIST_RESPONSE" -> {
+                val folderName = msg.optString("folderName", "")
+                val arr = msg.optJSONArray("files")
+                val list = buildList {
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val name = obj.optString("name").takeIf(String::isNotBlank) ?: continue
+                            add(
+                                RemoteFileItem(
+                                    name = name,
+                                    sizeBytes = obj.optLong("sizeBytes", 0L),
+                                    modifiedIso = obj.optString("modifiedIso", ""),
+                                ),
                             )
                         }
                     }
                 }
+                _sessionState.value = _sessionState.value.copy(
+                    sharedFolderName = folderName,
+                    sharedFiles = list,
+                )
             }
-        } catch (_: Exception) {
+            "FILE_OFFER" -> {
+                val store = phoneFileStore ?: return true
+                val fileId = msg.optString("fileId").takeIf(String::isNotBlank) ?: return true
+                val fileName = msg.optString("fileName").takeIf(String::isNotBlank) ?: return true
+                val fileSize = msg.optLong("fileSize", 0L)
+                val temp = store.tempCacheFile(fileId)
+                if (temp.exists()) temp.delete()
+                incomingTransfers[fileId] = IncomingFileTransfer(
+                    fileId = fileId,
+                    fileName = fileName,
+                    totalBytes = fileSize,
+                    tempFile = temp,
+                    stream = FileOutputStream(temp),
+                )
+                _sessionState.value = _sessionState.value.copy(
+                    activeTransfer = FileTransferProgress(fileId, fileName, 0L, fileSize),
+                    lastFileMessage = "Downloading $fileName…",
+                )
+            }
+            "FILE_ERROR" -> {
+                val reason = msg.optString("reason", "File transfer failed.")
+                _sessionState.value = _sessionState.value.copy(
+                    activeTransfer = null,
+                    lastFileMessage = reason,
+                )
+            }
+            "DISCONNECT" -> {
+                val reason = msg.optString("reason", "Session ended by Windows host.")
+                disconnectInternal(ConnectionState.DISCONNECTED, reason, host)
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun handleMediaPacket(packet: ProtocolCodec.MediaPacket, stats: FpsTracker) {
+        when (packet) {
+            is ProtocolCodec.MediaPacket.ScreenFrame -> {
+                if (_sessionState.value.isScreenSharePaused) return
+                val bmp = BitmapFactory.decodeByteArray(packet.jpegBytes, 0, packet.jpegBytes.size)
+                if (bmp != null) {
+                    _latestFrame.value = bmp
+                    val nextFps = stats.recordFrame(_sessionState.value.fps)
+                    if (_sessionState.value.frameWidth != packet.width ||
+                        _sessionState.value.frameHeight != packet.height ||
+                        _sessionState.value.fps != nextFps
+                    ) {
+                        _sessionState.value = _sessionState.value.copy(
+                            frameWidth = packet.width,
+                            frameHeight = packet.height,
+                            fps = nextFps,
+                        )
+                    }
+                }
+            }
+            is ProtocolCodec.MediaPacket.AudioChunk -> {
+                if (!_sessionState.value.isBluetoothTransport &&
+                    _sessionState.value.isAudioStreamingEnabled &&
+                    _sessionState.value.capabilities.audioAllowed
+                ) {
+                    playAudioChunk(packet)
+                }
+            }
+            is ProtocolCodec.MediaPacket.FileChunk -> {
+                val transfer = incomingTransfers[packet.fileId] ?: return
+                transfer.stream.write(packet.data)
+                transfer.receivedBytes += packet.data.size
+                _sessionState.value = _sessionState.value.copy(
+                    activeTransfer = FileTransferProgress(
+                        fileId = transfer.fileId,
+                        fileName = transfer.fileName,
+                        receivedBytes = transfer.receivedBytes,
+                        totalBytes = transfer.totalBytes,
+                    ),
+                )
+            }
+            is ProtocolCodec.MediaPacket.FileComplete -> {
+                val transfer = incomingTransfers.remove(packet.fileId) ?: return
+                try {
+                    transfer.stream.flush()
+                    transfer.stream.close()
+                    val actualSha = AndroidPhoneFileStore.sha256Hex(transfer.tempFile)
+                    if (actualSha != packet.sha256Hex) {
+                        transfer.tempFile.delete()
+                        _sessionState.value = _sessionState.value.copy(
+                            activeTransfer = null,
+                            lastFileMessage = "Checksum mismatch while saving ${transfer.fileName}.",
+                        )
+                    } else {
+                        val saved = phoneFileStore?.commitToDownloads(transfer.tempFile, transfer.fileName)
+                        val updatedList = if (saved != null) {
+                            listOf(saved) + _sessionState.value.savedFiles.take(19)
+                        } else {
+                            _sessionState.value.savedFiles
+                        }
+                        _sessionState.value = _sessionState.value.copy(
+                            activeTransfer = null,
+                            savedFiles = updatedList,
+                            lastFileMessage = saved?.let {
+                                "Saved ${it.name} to ${it.locationLabel}"
+                            } ?: "File received.",
+                        )
+                    }
+                } catch (ex: Exception) {
+                    try { transfer.stream.close() } catch (_: Exception) { }
+                    transfer.tempFile.delete()
+                    _sessionState.value = _sessionState.value.copy(
+                        activeTransfer = null,
+                        lastFileMessage = "Could not save ${transfer.fileName}: ${ex.message}",
+                    )
+                }
+            }
+            is ProtocolCodec.MediaPacket.ControlJson -> Unit
         }
     }
 
@@ -790,8 +1015,11 @@ class PcConnectClient(
         sessionScope = null
         try { controlSocket?.close() } catch (_: Exception) { }
         try { mediaSocket?.close() } catch (_: Exception) { }
+        try { bluetoothSocket?.close() } catch (_: Exception) { }
         controlSocket = null
         mediaSocket = null
+        bluetoothSocket = null
+        isBluetoothSession = false
         controlOut = null
         releaseAudioTrack()
         incomingTransfers.values.forEach { t ->
@@ -807,12 +1035,32 @@ class PcConnectClient(
             hostId = host?.id,
             hostName = host?.name,
             statusMessage = message,
+            isBluetoothTransport = host?.transport == TransportKind.BLUETOOTH,
             isScreenSharePaused = prev.isScreenSharePaused,
-            isAudioStreamingEnabled = prev.isAudioStreamingEnabled,
+            isAudioStreamingEnabled = if (host?.transport == TransportKind.BLUETOOTH) false else prev.isAudioStreamingEnabled,
             isClipboardSyncEnabled = prev.isClipboardSyncEnabled,
             isBatterySaverMode = prev.isBatterySaverMode,
             savedFiles = prev.savedFiles,
         )
+    }
+
+    private class FpsTracker {
+        private var windowStart = System.currentTimeMillis()
+        private var frames = 0
+
+        fun recordFrame(currentFps: Int): Int {
+            frames++
+            val now = System.currentTimeMillis()
+            val elapsed = now - windowStart
+            return if (elapsed >= 1000L) {
+                val computed = ((frames * 1000L) / elapsed).toInt()
+                frames = 0
+                windowStart = now
+                computed
+            } else {
+                currentFps
+            }
+        }
     }
 
     private class IncomingFileTransfer(

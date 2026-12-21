@@ -38,6 +38,7 @@ public sealed class HostStateChangedEventArgs : EventArgs
     public required IReadOnlyList<PairedDeviceRecord> PairedDevices { get; init; }
     public required IReadOnlyList<PendingAccessRequest> PendingRequests { get; init; }
     public ActiveSessionInfo? ActiveSession { get; init; }
+    public string BluetoothStatus { get; init; } = "Bluetooth standby";
 }
 
 /// <summary>
@@ -55,10 +56,12 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
     private readonly ConcurrentDictionary<string, PendingApprovalEntry> _pendingApprovals = new(StringComparer.Ordinal);
 
     private LanDiscoveryService? _discovery;
+    private BluetoothRfcommHostService? _bluetooth;
     private TcpListener? _controlListener;
     private TcpListener? _mediaListener;
     private CancellationTokenSource? _hostCts;
     private ActiveSessionRuntime? _activeSession;
+    private string _bluetoothStatus = "Bluetooth offline";
 
     private bool _allowScreen = true;
     private bool _allowInput = true;
@@ -216,6 +219,7 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
                 PairedDevices = _identity.GetPairedDevices(),
                 PendingRequests = _pendingApprovals.Values.Select(v => v.Request).OrderBy(r => r.RequestedAt).ToList(),
                 ActiveSession = _activeSession?.Info,
+                BluetoothStatus = _bluetoothStatus,
             };
         }
     }
@@ -248,6 +252,16 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
                 IsRunning = true;
                 _ = Task.Run(() => AcceptControlLoopAsync(token), token);
                 _ = Task.Run(() => AcceptMediaLoopAsync(token), token);
+
+                _bluetooth = new BluetoothRfcommHostService();
+                _bluetoothStatus = "Starting Bluetooth RFCOMM…";
+                _ = Task.Run(async () =>
+                {
+                    var (_, status) = await _bluetooth.StartAsync((readStream, writeStream, remoteLabel) =>
+                        HandleBluetoothClientAsync(readStream, writeStream, remoteLabel, token)).ConfigureAwait(false);
+                    _bluetoothStatus = status;
+                    RaiseStateChanged();
+                }, token);
             }
             catch
             {
@@ -278,6 +292,11 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
             try { _discovery?.Stop(); } catch { }
             try { _discovery?.Dispose(); } catch { }
             _discovery = null;
+
+            try { _bluetooth?.Stop(); } catch { }
+            try { _bluetooth?.Dispose(); } catch { }
+            _bluetooth = null;
+            _bluetoothStatus = "Bluetooth offline";
 
             try { _controlListener?.Stop(); } catch { }
             try { _mediaListener?.Stop(); } catch { }
@@ -380,14 +399,13 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
         var fileId = Guid.NewGuid().ToString("N");
         try
         {
-            await FrameCodec.WriteJsonFrameAsync(
-                session.ControlStream,
+            await SendControlEnvelopeAsync(
+                session,
                 new ControlEnvelope(
                     "FILE_OFFER",
                     FileId: fileId,
                     FileName: info.Name,
                     FileSize: info.Length),
-                session.ControlWriteLock,
                 session.Cts.Token).ConfigureAwait(false);
 
             _ = Task.Run(() => StreamFileOverMediaAsync(session, fileId, filePath), session.Cts.Token);
@@ -405,14 +423,13 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
         var folderName = Path.GetFileName(_sharedFolderPath);
         if (string.IsNullOrWhiteSpace(folderName)) folderName = _sharedFolderPath;
 
-        await FrameCodec.WriteJsonFrameAsync(
-            session.ControlStream,
+        await SendControlEnvelopeAsync(
+            session,
             new ControlEnvelope(
                 "FILE_LIST_RESPONSE",
                 FolderName: folderName,
                 Files: files,
                 FileTransferAllowed: AllowFileTransfer),
-            session.ControlWriteLock,
             session.Cts.Token).ConfigureAwait(false);
     }
 
@@ -420,10 +437,9 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
     {
         if (!AllowFileTransfer)
         {
-            await FrameCodec.WriteJsonFrameAsync(
-                session.ControlStream,
+            await SendControlEnvelopeAsync(
+                session,
                 new ControlEnvelope("FILE_ERROR", Reason: "File saving is disabled on the Windows host."),
-                session.ControlWriteLock,
                 session.Cts.Token).ConfigureAwait(false);
             return;
         }
@@ -431,10 +447,9 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
         var safePath = ResolveSafeSharedFile(requestedName);
         if (safePath is null)
         {
-            await FrameCodec.WriteJsonFrameAsync(
-                session.ControlStream,
+            await SendControlEnvelopeAsync(
+                session,
                 new ControlEnvelope("FILE_ERROR", Reason: "Requested file is not available in the shared folder."),
-                session.ControlWriteLock,
                 session.Cts.Token).ConfigureAwait(false);
             return;
         }
@@ -627,13 +642,13 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
 
                 if (string.Equals(first.Type, "PAIR_REQUEST", StringComparison.Ordinal))
                 {
-                    await HandlePairRequestAsync(ssl, writeLock, first, remoteIp, hostToken).ConfigureAwait(false);
+                    await HandlePairRequestAsync(ssl, writeLock, first, remoteIp, isBluetooth: false, hostToken).ConfigureAwait(false);
                     return;
                 }
 
                 if (string.Equals(first.Type, "SESSION_REQUEST", StringComparison.Ordinal))
                 {
-                    await HandleSessionClientAsync(ssl, writeLock, first, remoteIp, hostToken).ConfigureAwait(false);
+                    await HandleSessionClientAsync(ssl, ssl, writeLock, first, remoteIp, isBluetooth: false, hostToken).ConfigureAwait(false);
                 }
             }
         }
@@ -647,11 +662,83 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
         }
     }
 
+    private async Task HandleBluetoothClientAsync(
+        Stream readStream,
+        Stream writeStream,
+        string remoteLabel,
+        CancellationToken hostToken)
+    {
+        var writeLock = new SemaphoreSlim(1, 1);
+        try
+        {
+            var firstFrame = await FrameCodec.ReadTaggedFrameAsync(readStream, hostToken).ConfigureAwait(false);
+            if (firstFrame is null || firstFrame.Value.FrameType != ProtocolConstants.RfcommFrameControlJson)
+            {
+                return;
+            }
+
+            var first = System.Text.Json.JsonSerializer.Deserialize<ControlEnvelope>(
+                firstFrame.Value.Payload,
+                ProtocolConstants.JsonOptions);
+            if (first is null)
+            {
+                return;
+            }
+
+            if (string.Equals(first.Type, "PAIR_REQUEST", StringComparison.Ordinal))
+            {
+                await HandlePairRequestAsync(writeStream, writeLock, first, remoteLabel, isBluetooth: true, hostToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            if (string.Equals(first.Type, "SESSION_REQUEST", StringComparison.Ordinal))
+            {
+                await HandleSessionClientAsync(readStream, writeStream, writeLock, first, remoteLabel, isBluetooth: true, hostToken)
+                    .ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            // Bluetooth client disconnected.
+        }
+        finally
+        {
+            writeLock.Dispose();
+        }
+    }
+
+    private static Task WriteRawControlAsync(
+        Stream writeStream,
+        ControlEnvelope envelope,
+        SemaphoreSlim writeLock,
+        bool isBluetooth,
+        CancellationToken cancellationToken)
+    {
+        return isBluetooth
+            ? FrameCodec.WriteTaggedControlFrameAsync(writeStream, envelope, writeLock, cancellationToken)
+            : FrameCodec.WriteJsonFrameAsync(writeStream, envelope, writeLock, cancellationToken);
+    }
+
+    private static Task SendControlEnvelopeAsync(
+        ActiveSessionRuntime session,
+        ControlEnvelope envelope,
+        CancellationToken cancellationToken)
+    {
+        return WriteRawControlAsync(
+            session.ControlStream,
+            envelope,
+            session.ControlWriteLock,
+            session.IsBluetooth,
+            cancellationToken);
+    }
+
     private async Task HandlePairRequestAsync(
-        SslStream ssl,
+        Stream writeStream,
         SemaphoreSlim writeLock,
         ControlEnvelope request,
         string remoteIp,
+        bool isBluetooth,
         CancellationToken hostToken)
     {
         var deviceId = (request.DeviceId ?? string.Empty).Trim();
@@ -659,20 +746,22 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
 
         if (string.IsNullOrWhiteSpace(deviceId))
         {
-            await FrameCodec.WriteJsonFrameAsync(
-                ssl,
+            await WriteRawControlAsync(
+                writeStream,
                 new ControlEnvelope("PAIR_RESULT", Accepted: false, Reason: "Missing device identifier."),
                 writeLock,
+                isBluetooth,
                 hostToken).ConfigureAwait(false);
             return;
         }
 
         if (!_identity.TryVerifyPin(remoteIp, request.Pin, out var pinError))
         {
-            await FrameCodec.WriteJsonFrameAsync(
-                ssl,
+            await WriteRawControlAsync(
+                writeStream,
                 new ControlEnvelope("PAIR_RESULT", Accepted: false, Reason: pinError),
                 writeLock,
+                isBluetooth,
                 hostToken).ConfigureAwait(false);
             return;
         }
@@ -681,10 +770,11 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
             .ConfigureAwait(false);
         if (!approved)
         {
-            await FrameCodec.WriteJsonFrameAsync(
-                ssl,
+            await WriteRawControlAsync(
+                writeStream,
                 new ControlEnvelope("PAIR_RESULT", Accepted: false, Reason: "Pairing declined or timed out on Windows host."),
                 writeLock,
+                isBluetooth,
                 hostToken).ConfigureAwait(false);
             return;
         }
@@ -693,8 +783,8 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
         _identity.RotatePin();
         RaiseStateChanged();
 
-        await FrameCodec.WriteJsonFrameAsync(
-            ssl,
+        await WriteRawControlAsync(
+            writeStream,
             new ControlEnvelope(
                 "PAIR_RESULT",
                 Accepted: true,
@@ -704,32 +794,37 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
                 CertSha256: _identity.CertSha256,
                 MediaPort: MediaPort),
             writeLock,
+            isBluetooth,
             hostToken).ConfigureAwait(false);
     }
 
     private async Task HandleSessionClientAsync(
-        SslStream ssl,
+        Stream readStream,
+        Stream writeStream,
         SemaphoreSlim writeLock,
         ControlEnvelope request,
         string remoteIp,
+        bool isBluetooth,
         CancellationToken hostToken)
     {
         if (!_identity.TryAuthenticateDevice(request.DeviceId, request.AuthToken, out var pairedDevice) || pairedDevice is null)
         {
-            await FrameCodec.WriteJsonFrameAsync(
-                ssl,
+            await WriteRawControlAsync(
+                writeStream,
                 new ControlEnvelope("SESSION_RESULT", Accepted: false, Reason: "Device is not paired or token was revoked."),
                 writeLock,
+                isBluetooth,
                 hostToken).ConfigureAwait(false);
             return;
         }
 
         if (_activeSession is not null)
         {
-            await FrameCodec.WriteJsonFrameAsync(
-                ssl,
+            await WriteRawControlAsync(
+                writeStream,
                 new ControlEnvelope("SESSION_RESULT", Accepted: false, Reason: "Another remote session is already active."),
                 writeLock,
+                isBluetooth,
                 hostToken).ConfigureAwait(false);
             return;
         }
@@ -751,10 +846,11 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
 
         if (!approved)
         {
-            await FrameCodec.WriteJsonFrameAsync(
-                ssl,
+            await WriteRawControlAsync(
+                writeStream,
                 new ControlEnvelope("SESSION_RESULT", Accepted: false, Reason: "Session declined or timed out on Windows host."),
                 writeLock,
+                isBluetooth,
                 hostToken).ConfigureAwait(false);
             return;
         }
@@ -766,9 +862,14 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
         var sessionRuntime = new ActiveSessionRuntime(
             new ActiveSessionInfo(sessionId, pairedDevice.DeviceId, pairedDevice.DeviceName, remoteIp, DateTimeOffset.UtcNow),
             mediaToken,
-            ssl,
+            writeStream,
             writeLock,
+            isBluetooth,
             sessionCts);
+        if (isBluetooth)
+        {
+            sessionRuntime.AttachMedia(writeStream, writeLock);
+        }
 
         lock (_stateLock)
         {
@@ -777,8 +878,8 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
                 sessionCts.Dispose();
                 return;
             }
-            _clientScreenEnabled = true;
-            _clientAudioEnabled = true;
+            _clientScreenEnabled = !isBluetooth;
+            _clientAudioEnabled = !isBluetooth;
             _clientClipboardEnabled = true;
             _activeSession = sessionRuntime;
         }
@@ -787,8 +888,8 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
 
         try
         {
-            await FrameCodec.WriteJsonFrameAsync(
-                ssl,
+            await SendControlEnvelopeAsync(
+                sessionRuntime,
                 new ControlEnvelope(
                     "SESSION_RESULT",
                     Accepted: true,
@@ -800,16 +901,33 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
                     ScreenAllowed: AllowScreenCapture,
                     InputAllowed: AllowInputControl,
                     ClipboardAllowed: AllowClipboardSync,
-                    AudioAllowed: AllowAudioStreaming,
+                    AudioAllowed: !isBluetooth && AllowAudioStreaming,
                     FileTransferAllowed: AllowFileTransfer),
-                writeLock,
                 sessionCts.Token).ConfigureAwait(false);
 
             StartActiveCapturePipelines(sessionRuntime);
+            if (isBluetooth)
+            {
+                _ = Task.Run(() => RunBluetoothScreenLoopAsync(sessionRuntime), sessionCts.Token);
+            }
 
             while (!sessionCts.Token.IsCancellationRequested)
             {
-                var msg = await FrameCodec.ReadJsonFrameAsync(ssl, sessionCts.Token).ConfigureAwait(false);
+                ControlEnvelope? msg;
+                if (isBluetooth)
+                {
+                    var tagged = await FrameCodec.ReadTaggedFrameAsync(readStream, sessionCts.Token).ConfigureAwait(false);
+                    if (tagged is null) break;
+                    if (tagged.Value.FrameType != ProtocolConstants.RfcommFrameControlJson) continue;
+                    msg = System.Text.Json.JsonSerializer.Deserialize<ControlEnvelope>(
+                        tagged.Value.Payload,
+                        ProtocolConstants.JsonOptions);
+                }
+                else
+                {
+                    msg = await FrameCodec.ReadJsonFrameAsync(readStream, sessionCts.Token).ConfigureAwait(false);
+                }
+
                 if (msg is null)
                 {
                     break;
@@ -830,18 +948,17 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
                         }
                         break;
                     case "PING":
-                        await FrameCodec.WriteJsonFrameAsync(
-                            ssl,
+                        await SendControlEnvelopeAsync(
+                            sessionRuntime,
                             new ControlEnvelope("PONG", Timestamp: msg.Timestamp),
-                            writeLock,
                             sessionCts.Token).ConfigureAwait(false);
                         break;
                     case "STREAM_PREFS":
                         if (msg.MaxWidth.HasValue) _streamMaxWidth = Math.Clamp(msg.MaxWidth.Value, 640, 1920);
                         if (msg.JpegQuality.HasValue) _streamJpegQuality = Math.Clamp(msg.JpegQuality.Value, 35, 90);
-                        if (msg.TargetFps.HasValue) _streamTargetFps = Math.Clamp(msg.TargetFps.Value, 4, 30);
+                        if (msg.TargetFps.HasValue) _streamTargetFps = Math.Clamp(msg.TargetFps.Value, 2, 30);
                         if (msg.ScreenEnabled.HasValue) _clientScreenEnabled = msg.ScreenEnabled.Value;
-                        if (msg.AudioEnabled.HasValue) _clientAudioEnabled = msg.AudioEnabled.Value;
+                        if (msg.AudioEnabled.HasValue) _clientAudioEnabled = !isBluetooth && msg.AudioEnabled.Value;
                         if (msg.ClipboardEnabled.HasValue) _clientClipboardEnabled = msg.ClipboardEnabled.Value;
                         break;
                     case "FILE_LIST_REQUEST":
@@ -870,6 +987,38 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
                 }
             }
             RaiseStateChanged();
+        }
+    }
+
+    private async Task RunBluetoothScreenLoopAsync(ActiveSessionRuntime session)
+    {
+        var token = session.Cts.Token;
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                if (AllowScreenCapture && _clientScreenEnabled)
+                {
+                    var btMaxWidth = Math.Min(_streamMaxWidth, 800);
+                    var btQuality = Math.Min(_streamJpegQuality, 45);
+                    var frame = _screenCapture.CaptureFrame(btMaxWidth, btQuality);
+                    if (frame is not null && session.MediaStream is not null && session.MediaWriteLock is not null)
+                    {
+                        var payload = FrameCodec.BuildScreenPayload(frame.Width, frame.Height, frame.JpegBytes);
+                        await FrameCodec.WriteMediaFrameAsync(
+                            session.MediaStream,
+                            ProtocolConstants.MediaFrameScreenJpeg,
+                            payload,
+                            session.MediaWriteLock,
+                            token).ConfigureAwait(false);
+                    }
+                }
+                await Task.Delay(AllowScreenCapture && _clientScreenEnabled ? 250 : 300, token).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            // Bluetooth stream stopped.
         }
     }
 
@@ -953,35 +1102,37 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
             {
                 try
                 {
-                    await FrameCodec.WriteJsonFrameAsync(
-                        session.ControlStream,
+                    await SendControlEnvelopeAsync(
+                        session,
                         new ControlEnvelope("CLIPBOARD_SET", ClipboardText: text),
-                        session.ControlWriteLock,
                         session.Cts.Token).ConfigureAwait(false);
                 }
                 catch { }
             });
         });
 
-        _audioCapture.Start((sampleRate, channels, pcm16) =>
+        if (!session.IsBluetooth)
         {
-            if (!AllowAudioStreaming || !_clientAudioEnabled || session.Cts.IsCancellationRequested) return;
-            var media = session.MediaStream;
-            var mediaLock = session.MediaWriteLock;
-            if (media is null || mediaLock is null) return;
-
-            var payload = FrameCodec.BuildAudioPayload(sampleRate, channels, 16, pcm16);
-            try
+            _audioCapture.Start((sampleRate, channels, pcm16) =>
             {
-                FrameCodec.WriteMediaFrameAsync(
-                    media,
-                    ProtocolConstants.MediaFrameAudioPcm16,
-                    payload,
-                    mediaLock,
-                    session.Cts.Token).GetAwaiter().GetResult();
-            }
-            catch { }
-        });
+                if (!AllowAudioStreaming || !_clientAudioEnabled || session.Cts.IsCancellationRequested) return;
+                var media = session.MediaStream;
+                var mediaLock = session.MediaWriteLock;
+                if (media is null || mediaLock is null) return;
+
+                var payload = FrameCodec.BuildAudioPayload(sampleRate, channels, 16, pcm16);
+                try
+                {
+                    FrameCodec.WriteMediaFrameAsync(
+                        media,
+                        ProtocolConstants.MediaFrameAudioPcm16,
+                        payload,
+                        mediaLock,
+                        session.Cts.Token).GetAwaiter().GetResult();
+                }
+                catch { }
+            });
+        }
     }
 
     private void DisconnectActiveSessionInternal(string reason)
@@ -997,10 +1148,9 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
         _clipboardService.Stop();
         try
         {
-            FrameCodec.WriteJsonFrameAsync(
-                session.ControlStream,
+            SendControlEnvelopeAsync(
+                session,
                 new ControlEnvelope("DISCONNECT", Reason: reason),
-                session.ControlWriteLock,
                 CancellationToken.None).Wait(250);
         }
         catch { }
@@ -1016,16 +1166,15 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
 
         try
         {
-            await FrameCodec.WriteJsonFrameAsync(
-                session.ControlStream,
+            await SendControlEnvelopeAsync(
+                session,
                 new ControlEnvelope(
                     "CAPABILITIES_UPDATE",
                     ScreenAllowed: AllowScreenCapture,
                     InputAllowed: AllowInputControl,
                     ClipboardAllowed: AllowClipboardSync,
-                    AudioAllowed: AllowAudioStreaming,
+                    AudioAllowed: !session.IsBluetooth && AllowAudioStreaming,
                     FileTransferAllowed: AllowFileTransfer),
-                session.ControlWriteLock,
                 session.Cts.Token).ConfigureAwait(false);
         }
         catch { }
@@ -1112,26 +1261,29 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
         public ActiveSessionRuntime(
             ActiveSessionInfo info,
             string mediaToken,
-            SslStream controlStream,
+            Stream controlStream,
             SemaphoreSlim controlWriteLock,
+            bool isBluetooth,
             CancellationTokenSource cts)
         {
             Info = info;
             MediaToken = mediaToken;
             ControlStream = controlStream;
             ControlWriteLock = controlWriteLock;
+            IsBluetooth = isBluetooth;
             Cts = cts;
         }
 
         public ActiveSessionInfo Info { get; }
         public string MediaToken { get; }
-        public SslStream ControlStream { get; }
+        public Stream ControlStream { get; }
         public SemaphoreSlim ControlWriteLock { get; }
+        public bool IsBluetooth { get; }
         public CancellationTokenSource Cts { get; }
-        public SslStream? MediaStream { get; private set; }
+        public Stream? MediaStream { get; private set; }
         public SemaphoreSlim? MediaWriteLock { get; private set; }
 
-        public void AttachMedia(SslStream mediaStream, SemaphoreSlim mediaWriteLock)
+        public void AttachMedia(Stream mediaStream, SemaphoreSlim mediaWriteLock)
         {
             MediaStream = mediaStream;
             MediaWriteLock = mediaWriteLock;

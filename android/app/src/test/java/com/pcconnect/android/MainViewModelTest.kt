@@ -5,8 +5,18 @@ import com.pcconnect.android.data.PcHostRepository
 import com.pcconnect.android.data.StreamQualityPreset
 import com.pcconnect.android.data.ThemeMode
 import com.pcconnect.android.data.ThemePreferenceRepository
+import com.pcconnect.android.data.ThemeStyle
+import com.pcconnect.android.model.CustomShortcut
 import com.pcconnect.android.model.DiscoveredPc
 import com.pcconnect.android.model.PcHost
+import com.pcconnect.android.model.TransportKind
+import com.pcconnect.android.model.WindowsKeyCatalog
+import com.pcconnect.android.network.BluetoothBondedPc
+import com.pcconnect.android.network.BluetoothQueryResult
+import com.pcconnect.android.notifications.AppNotificationEntry
+import com.pcconnect.android.notifications.NotificationCategory
+import com.pcconnect.android.notifications.NotificationDispatcher
+import com.pcconnect.android.ui.ThemeCatalog
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -18,6 +28,11 @@ private class FakeHostRepository(
 ) : PcHostRepository, ThemePreferenceRepository {
     var hosts: List<PcHost> = initialHosts
     var themeMode: ThemeMode = initialTheme
+    var themeStyle: ThemeStyle = ThemeStyle.NEON_TECH
+    var notificationsEnabled: Boolean = true
+    var compactLayout: Boolean = false
+    var autoOpenSession: Boolean = true
+    var customShortcuts: List<CustomShortcut> = WindowsKeyCatalog.defaultCustomShortcuts
     var streamQuality: StreamQualityPreset = StreamQualityPreset.BALANCED
     var hasSeenWalkthrough: Boolean = true
     var experimentalLandscape: Boolean = true
@@ -35,6 +50,31 @@ private class FakeHostRepository(
     override fun loadThemeMode(): ThemeMode = themeMode
     override fun saveThemeMode(mode: ThemeMode) {
         this.themeMode = mode
+    }
+
+    override fun loadThemeStyle(): ThemeStyle = themeStyle
+    override fun saveThemeStyle(style: ThemeStyle) {
+        this.themeStyle = style
+    }
+
+    override fun loadNotificationsEnabled(): Boolean = notificationsEnabled
+    override fun saveNotificationsEnabled(enabled: Boolean) {
+        this.notificationsEnabled = enabled
+    }
+
+    override fun loadCompactLayout(): Boolean = compactLayout
+    override fun saveCompactLayout(enabled: Boolean) {
+        this.compactLayout = enabled
+    }
+
+    override fun loadAutoOpenSession(): Boolean = autoOpenSession
+    override fun saveAutoOpenSession(enabled: Boolean) {
+        this.autoOpenSession = enabled
+    }
+
+    override fun loadCustomShortcuts(): List<CustomShortcut> = customShortcuts
+    override fun saveCustomShortcuts(shortcuts: List<CustomShortcut>) {
+        this.customShortcuts = shortcuts
     }
 
     override fun loadStreamQuality(): StreamQualityPreset = streamQuality
@@ -263,5 +303,130 @@ class MainViewModelTest {
         assertEquals(AppSection.TROUBLESHOOT, vm.state.value.section)
         assertEquals(TroubleshootTopic.PAIRING_AUTH, vm.state.value.activeTroubleshootTopic)
         assertEquals(false, vm.state.value.isLandscapeSession)
+        assertEquals(TroubleshootTopic.CONNECTION_ERROR, MainViewModel.inferTroubleshootTopic("Bluetooth RFCOMM timed out"))
+    }
+
+    @Test
+    fun bluetoothHostAddDeduplicateAndPairingStateWork() {
+        val repo = FakeHostRepository()
+        val vm = MainViewModel(repo, repo)
+
+        vm.openBluetoothPicker()
+        assertEquals(true, vm.state.value.showBluetoothPicker)
+        vm.applyBluetoothQueryResult(
+            BluetoothQueryResult.Ready(
+                listOf(BluetoothBondedPc(name = "Studio-PC", address = "AA:BB:CC:11:22:33")),
+            ),
+        )
+        assertEquals(1, vm.state.value.bluetoothDevices.size)
+
+        val first = vm.addOrSelectBluetoothPc(BluetoothBondedPc(name = "Studio-PC", address = "AA:BB:CC:11:22:33"))
+        assertEquals(TransportKind.BLUETOOTH, first.transport)
+        assertEquals("AA:BB:CC:11:22:33", first.bluetoothAddress)
+        assertEquals(false, first.isPaired)
+        assertEquals(false, vm.state.value.showBluetoothPicker)
+        assertEquals("Bluetooth · AA:BB:CC:11:22:33", first.endpointLabel())
+
+        // Adding the same Bluetooth address again updates in place without duplicating
+        val second = vm.addOrSelectBluetoothPc(BluetoothBondedPc(name = "Studio-PC-Renamed", address = "aa:bb:cc:11:22:33"))
+        assertEquals(1, vm.state.value.hosts.size)
+        assertEquals(first.id, second.id)
+        assertEquals("Studio-PC-Renamed", vm.state.value.hosts.first().name)
+        assertEquals(true, second.copy(authToken = "bt-token-1").isPaired)
+    }
+
+    @Test
+    fun sevenThemesLightDarkAndNotificationsWork() {
+        assertEquals(7, ThemeStyle.entries.size)
+        ThemeStyle.entries.forEach { style ->
+            val light = ThemeCatalog.paletteFor(style, isDark = false)
+            val dark = ThemeCatalog.paletteFor(style, isDark = true)
+            assertEquals(false, light.isDark)
+            assertEquals(true, dark.isDark)
+        }
+
+        val alertsPosted = mutableListOf<String>()
+        var liveCleared = 0
+        val dispatcher = object : NotificationDispatcher {
+            override fun updateLiveSessionNotification(title: String, body: String, isConnected: Boolean) = Unit
+            override fun clearLiveSessionNotification() {
+                liveCleared++
+            }
+            override fun postAlertNotification(title: String, body: String, category: NotificationCategory) {
+                alertsPosted += "$title:$body"
+            }
+        }
+
+        val repo = FakeHostRepository()
+        val vm = MainViewModel(repo, repo, notificationDispatcher = dispatcher)
+
+        // Cycle through all 7 themes and back to NEON_TECH
+        val seen = mutableSetOf(vm.state.value.themeStyle)
+        repeat(7) {
+            vm.cycleThemeStyle()
+            seen += vm.state.value.themeStyle
+        }
+        assertEquals(7, seen.size)
+        assertEquals(ThemeStyle.NEON_TECH, vm.state.value.themeStyle)
+
+        vm.setThemeStyle(ThemeStyle.EMERALD_PULSE)
+        assertEquals(ThemeStyle.EMERALD_PULSE, repo.themeStyle)
+
+        vm.setCompactLayout(true)
+        vm.setAutoOpenSession(false)
+        assertEquals(true, repo.compactLayout)
+        assertEquals(false, repo.autoOpenSession)
+
+        vm.recordNotification(
+            title = "Paired",
+            body = "WorkPC verified",
+            category = NotificationCategory.PAIRING,
+            pushOsAlert = true,
+        )
+        assertEquals(1, vm.state.value.notifications.count { !it.isRead })
+        assertEquals(1, alertsPosted.size)
+
+        vm.openNotificationCenter()
+        assertEquals(true, vm.state.value.showNotificationCenter)
+        assertEquals(0, vm.state.value.notifications.count { !it.isRead })
+
+        vm.setNotificationsEnabled(false)
+        assertEquals(false, repo.notificationsEnabled)
+        assertEquals(1, liveCleared)
+
+        vm.clearNotifications()
+        assertEquals(0, vm.state.value.notifications.size)
+    }
+
+    @Test
+    fun functionKeysAndCustomShortcutsPersistCleanly() {
+        assertEquals(12, WindowsKeyCatalog.functionKeys.size)
+        val f4 = WindowsKeyCatalog.functionKeys.first { it.label == "F4" }
+        assertEquals(0x73, f4.vkCode)
+
+        val repo = FakeHostRepository()
+        val vm = MainViewModel(repo, repo)
+        val initialCount = vm.state.value.customShortcuts.size
+        assertEquals(true, vm.state.value.customShortcuts.any { it.comboDisplay() == "Alt+F4" })
+
+        vm.addCustomShortcut(
+            label = "New Tab",
+            keyCode = 'T'.code,
+            keyName = "T",
+            ctrl = true,
+            alt = false,
+            shift = true,
+            meta = false,
+        )
+        assertEquals(initialCount + 1, vm.state.value.customShortcuts.size)
+        val added = vm.state.value.customShortcuts.last()
+        assertEquals("Ctrl+Shift+T", added.comboDisplay())
+        assertEquals(initialCount + 1, repo.customShortcuts.size)
+
+        vm.removeCustomShortcut(added.id)
+        assertEquals(initialCount, vm.state.value.customShortcuts.size)
+
+        vm.resetCustomShortcuts()
+        assertEquals(WindowsKeyCatalog.defaultCustomShortcuts.size, vm.state.value.customShortcuts.size)
     }
 }

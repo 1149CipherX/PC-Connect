@@ -28,12 +28,20 @@
                     </StackPanel>
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Content="Phone on PC" Command="{Binding OpenPhoneViewerCommand}"
+                            Padding="13,7" Margin="0,0,8,0"
+                            Background="{DynamicResource OnlineCardBg}" Foreground="{DynamicResource OnlineCardTitle}"
+                            BorderBrush="{DynamicResource OnlineCardBorder}" BorderThickness="1" FontSize="12" FontWeight="SemiBold" Cursor="Hand" />
                     <Button Content="{Binding TroubleshootToggleLabel}" Command="{Binding ToggleTroubleshootCommand}"
-                            Padding="13,7" Margin="0,0,10,0"
+                            Padding="13,7" Margin="0,0,8,0"
                             Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Accent}"
                             BorderBrush="{DynamicResource Border}" BorderThickness="1" FontSize="12" FontWeight="SemiBold" Cursor="Hand" />
+                    <Button Content="{Binding ThemeStyleLabel}" Command="{Binding CycleThemeStyleCommand}"
+                            Padding="13,7" Margin="0,0,8,0"
+                            Background="{DynamicResource BadgeBg}" Foreground="{DynamicResource BadgeInk}"
+                            BorderBrush="{DynamicResource Border}" BorderThickness="1" FontSize="12" FontWeight="SemiBold" Cursor="Hand" />
                     <Button Content="{Binding ThemeToggleLabel}" Command="{Binding ToggleThemeCommand}"
-                            Padding="13,7" Margin="0,0,10,0"
+                            Padding="13,7" Margin="0,0,8,0"
                             Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}"
                             BorderBrush="{DynamicResource Border}" BorderThickness="1" FontSize="12" Cursor="Hand" />
                     <Button Content="{Binding HostToggleLabel}" Command="{Binding ToggleHostCommand}"
@@ -78,7 +86,26 @@
 
                 <StackPanel Grid.Row="0" Grid.ColumnSpan="2" Margin="0,0,0,22">
                     <TextBlock Text="Host dashboard" FontSize="26" FontWeight="SemiBold" Foreground="{DynamicResource Ink}" />
-                    <TextBlock Text="Manage LAN discovery, 6-digit pairing PIN, incoming requests, and active session permissions." FontSize="14" Foreground="{DynamicResource MutedInk}" Margin="0,5,0,0" />
+                    <TextBlock Text="Manage LAN discovery, Bluetooth RFCOMM, 6-digit pairing PIN, notifications, and live session permissions." FontSize="14" Foreground="{DynamicResource MutedInk}" Margin="0,5,0,0" />
+                    <Border Visibility="{Binding HasNotificationBanner, Converter={StaticResource BoolToVis}}"
+                            Background="{DynamicResource BadgeBg}" BorderBrush="{DynamicResource Accent}" BorderThickness="1" CornerRadius="10" Padding="12,9" Margin="0,12,0,0">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Ellipse Width="9" Height="9" Fill="{DynamicResource Accent}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding NotificationTitle}" Foreground="{DynamicResource BadgeInk}" FontSize="12" FontWeight="Bold" />
+                                <TextBlock Text="{Binding NotificationBody}" Foreground="{DynamicResource Ink}" FontSize="11" TextWrapping="Wrap" Margin="0,2,0,0" />
+                            </StackPanel>
+                            <Button Grid.Column="2" Content="Dismiss" Command="{Binding DismissNotificationCommand}"
+                                    Padding="10,4" Margin="10,0,0,0" VerticalAlignment="Center"
+                                    Background="{DynamicResource CardBackground}" Foreground="{DynamicResource Ink}"
+                                    BorderBrush="{DynamicResource Border}" BorderThickness="1" FontSize="11" Cursor="Hand" />
+                        </Grid>
+                    </Border>
                 </StackPanel>
 
                 <!-- Local Host Status -->
@@ -343,9 +370,26 @@
                         </Grid>
                         <Border Background="{DynamicResource SurfaceAlt}" BorderBrush="{DynamicResource SurfaceAltBorder}" BorderThickness="1" CornerRadius="10" Padding="12" Margin="0,12,0,0">
                             <StackPanel>
-                                <CheckBox Content="Auto-connect verified devices (no repeat Accept prompt)" IsChecked="{Binding AutoApprovePairedDevices}" Foreground="{DynamicResource Ink}" FontWeight="SemiBold" FontSize="12" />
-                                <TextBlock Text="{Binding AutoApproveStatus}" Foreground="{DynamicResource MutedInk}" FontSize="11" Margin="20,3,0,0" />
+                                <TextBlock Text="BLUETOOTH RFCOMM MODE" Foreground="{DynamicResource MutedInk}" FontSize="10" FontWeight="SemiBold" />
+                                <TextBlock Text="{Binding BluetoothStatus}" Foreground="{DynamicResource Accent}" FontSize="12" FontWeight="SemiBold" Margin="0,3,0,0" />
+                                <TextBlock Text="Note: Best for Mouse, Keyboard &amp; Clipboard without Wi-Fi (low-FPS preview only, no audio). Pair your phone in Windows Bluetooth Settings first." Foreground="{DynamicResource MutedInk}" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap" />
                             </StackPanel>
+                        </Border>
+                        <Border Background="{DynamicResource SurfaceAlt}" BorderBrush="{DynamicResource SurfaceAltBorder}" BorderThickness="1" CornerRadius="10" Padding="12" Margin="0,12,0,0">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Margin="0,0,12,0">
+                                    <CheckBox Content="Auto-connect verified devices (no repeat Accept prompt)" IsChecked="{Binding AutoApprovePairedDevices}" Foreground="{DynamicResource Ink}" FontWeight="SemiBold" FontSize="12" />
+                                    <TextBlock Text="{Binding AutoApproveStatus}" Foreground="{DynamicResource MutedInk}" FontSize="11" Margin="20,3,0,0" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1">
+                                    <CheckBox Content="Windows tray &amp; balloon notifications" IsChecked="{Binding NotificationsEnabled}" Foreground="{DynamicResource Ink}" FontWeight="SemiBold" FontSize="12" />
+                                    <TextBlock Text="Show Windows tray alerts for pairing requests, connects &amp; transfers." Foreground="{DynamicResource MutedInk}" FontSize="11" Margin="20,3,0,0" />
+                                </StackPanel>
+                            </Grid>
                         </Border>
                         <Border Background="{DynamicResource SurfaceAlt}" BorderBrush="{DynamicResource SurfaceAltBorder}" BorderThickness="1" CornerRadius="10" Padding="12" Margin="0,12,0,0">
                             <Grid>
@@ -379,8 +423,12 @@
                                 <TextBlock Text="Troubleshooting &amp; quick fixes" Style="{StaticResource SectionTitle}" />
                                 <TextBlock Text="Common fixes for LAN discovery, Windows Firewall, port conflicts, and pairing." Style="{StaticResource BodyCopy}" Margin="0,4,0,0" />
                             </StackPanel>
-                            <Button Grid.Column="1" Content="{Binding CopyFirewallLabel}" Command="{Binding CopyFirewallCommand}"
-                                    Padding="12,7" Background="{DynamicResource Accent}" Foreground="White" BorderThickness="0" FontSize="11" FontWeight="SemiBold" Cursor="Hand" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                <Button Content="Allow in Firewall (Admin)" Command="{Binding AllowFirewallCommand}"
+                                        Padding="12,7" Margin="0,0,8,0" Background="{DynamicResource OnlineCardBg}" Foreground="{DynamicResource OnlineCardTitle}" BorderBrush="{DynamicResource OnlineCardBorder}" BorderThickness="1" FontSize="11" FontWeight="SemiBold" Cursor="Hand" />
+                                <Button Content="{Binding CopyFirewallLabel}" Command="{Binding CopyFirewallCommand}"
+                                        Padding="12,7" Background="{DynamicResource Accent}" Foreground="White" BorderThickness="0" FontSize="11" FontWeight="SemiBold" Cursor="Hand" />
+                            </StackPanel>
                         </Grid>
                         <Grid Margin="0,14,0,0">
                             <Grid.ColumnDefinitions>

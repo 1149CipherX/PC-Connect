@@ -8,7 +8,9 @@ object ProtocolDefaults {
     const val MEDIA_PORT = 48252
 }
 
-/** A saved PC endpoint, optionally paired with a pinned TLS certificate fingerprint and token. */
+enum class TransportKind { WIFI, BLUETOOTH }
+
+/** A saved PC endpoint, optionally paired with a pinned TLS certificate or Bluetooth RFCOMM address. */
 data class PcHost(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -18,13 +20,21 @@ data class PcHost(
     val mediaPort: Int = ProtocolDefaults.MEDIA_PORT,
     val certSha256: String? = null,
     val authToken: String? = null,
+    val transport: TransportKind = TransportKind.WIFI,
+    val bluetoothAddress: String? = null,
 ) {
     val isPaired: Boolean
-        get() = !certSha256.isNullOrBlank() && !authToken.isNullOrBlank()
+        get() = when (transport) {
+            TransportKind.WIFI -> !certSha256.isNullOrBlank() && !authToken.isNullOrBlank()
+            TransportKind.BLUETOOTH -> !bluetoothAddress.isNullOrBlank() && !authToken.isNullOrBlank()
+        }
 
     fun effectiveControlPort(): Int = port ?: ProtocolDefaults.CONTROL_PORT
 
-    fun endpointLabel(): String = if (port == null) address else "$address:$port"
+    fun endpointLabel(): String = when (transport) {
+        TransportKind.BLUETOOTH -> "Bluetooth · ${bluetoothAddress ?: address}"
+        TransportKind.WIFI -> if (port == null) address else "$address:$port"
+    }
 
     fun shortFingerprint(): String? {
         val fp = certSha256?.takeIf { it.length >= 16 } ?: return certSha256
@@ -119,6 +129,8 @@ object PcHostInput {
             mediaPort = existingHost?.mediaPort ?: ProtocolDefaults.MEDIA_PORT,
             certSha256 = if (endpointChanged) null else existingHost?.certSha256,
             authToken = if (endpointChanged) null else existingHost?.authToken,
+            transport = existingHost?.transport ?: TransportKind.WIFI,
+            bluetoothAddress = existingHost?.bluetoothAddress,
         )
         return HostParseResult.Valid(host)
     }

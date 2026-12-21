@@ -21,6 +21,7 @@ public static class ProtocolConstants
     public const byte MediaFrameAudioPcm16 = 0x02;
     public const byte MediaFrameFileChunk = 0x03;
     public const byte MediaFrameFileComplete = 0x04;
+    public const byte RfcommFrameControlJson = 0x10;
 
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -144,6 +145,47 @@ public static class FrameCodec
         }
 
         return JsonSerializer.Deserialize<ControlEnvelope>(payload, ProtocolConstants.JsonOptions);
+    }
+
+    public static async Task WriteTaggedControlFrameAsync(
+        Stream stream,
+        ControlEnvelope envelope,
+        SemaphoreSlim writeLock,
+        CancellationToken cancellationToken)
+    {
+        var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(envelope, ProtocolConstants.JsonOptions);
+        await WriteMediaFrameAsync(
+            stream,
+            ProtocolConstants.RfcommFrameControlJson,
+            jsonBytes,
+            writeLock,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public static async Task<(byte FrameType, byte[] Payload)?> ReadTaggedFrameAsync(
+        Stream stream,
+        CancellationToken cancellationToken)
+    {
+        var header = new byte[5];
+        if (!await ReadExactlyAsync(stream, header, cancellationToken).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        var frameType = header[0];
+        var length = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(1, 4));
+        if (length <= 0 || length > ProtocolConstants.MaxMediaPayloadBytes)
+        {
+            throw new InvalidDataException($"Invalid tagged frame length: {length}");
+        }
+
+        var payload = new byte[length];
+        if (!await ReadExactlyAsync(stream, payload, cancellationToken).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        return (frameType, payload);
     }
 
     public static async Task WriteMediaFrameAsync(

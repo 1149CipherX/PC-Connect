@@ -25,8 +25,10 @@ object ProtocolCodec {
     const val FRAME_AUDIO_PCM16: Byte = 0x02
     const val FRAME_FILE_CHUNK: Byte = 0x03
     const val FRAME_FILE_COMPLETE: Byte = 0x04
+    const val FRAME_CONTROL_JSON: Byte = 0x10
 
     sealed interface MediaPacket {
+        data class ControlJson(val json: JSONObject) : MediaPacket
         data class ScreenFrame(val width: Int, val height: Int, val jpegBytes: ByteArray) : MediaPacket
         data class AudioChunk(
             val sampleRate: Int,
@@ -48,6 +50,33 @@ object ProtocolCodec {
         val packet = ByteBuffer.allocate(4 + bytes.size).order(ByteOrder.BIG_ENDIAN)
         packet.putInt(bytes.size)
         packet.put(bytes)
+        out.write(packet.array())
+        out.flush()
+    }
+
+    @Synchronized
+    fun writeTaggedControlFrame(out: OutputStream, json: JSONObject) {
+        val bytes = json.toString().toByteArray(Charsets.UTF_8)
+        if (bytes.size > MAX_CONTROL_BYTES) {
+            throw IOException("Control packet exceeds maximum allowed size.")
+        }
+        val packet = ByteBuffer.allocate(5 + bytes.size).order(ByteOrder.BIG_ENDIAN)
+        packet.put(FRAME_CONTROL_JSON)
+        packet.putInt(bytes.size)
+        packet.put(bytes)
+        out.write(packet.array())
+        out.flush()
+    }
+
+    @Synchronized
+    fun writeTaggedBinaryFrame(out: OutputStream, frameType: Byte, payload: ByteArray) {
+        if (payload.size > MAX_MEDIA_BYTES) {
+            throw IOException("Media packet exceeds maximum allowed size.")
+        }
+        val packet = ByteBuffer.allocate(5 + payload.size).order(ByteOrder.BIG_ENDIAN)
+        packet.put(frameType)
+        packet.putInt(payload.size)
+        packet.put(payload)
         out.write(packet.array())
         out.flush()
     }
@@ -83,6 +112,12 @@ object ProtocolCodec {
         val buf = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
 
         return when (type) {
+            FRAME_CONTROL_JSON -> {
+                if (payload.size > MAX_CONTROL_BYTES) {
+                    throw IOException("Invalid control frame size: ${payload.size}")
+                }
+                MediaPacket.ControlJson(JSONObject(String(payload, Charsets.UTF_8)))
+            }
             FRAME_SCREEN_JPEG -> {
                 if (payload.size < 8) throw IOException("Truncated screen frame.")
                 val width = buf.int

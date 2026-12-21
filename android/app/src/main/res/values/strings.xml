@@ -1,0 +1,4 @@
+<resources>
+    <string name="accessibility_service_label">PC Connect Phone Remote Control</string>
+    <string name="accessibility_service_desc">Lets your authorized Windows PC tap, swipe, navigate (Back/Home/Recents), and type while mirroring your phone screen.</string>
+</resources>

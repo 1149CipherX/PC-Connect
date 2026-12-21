@@ -41,7 +41,7 @@ public sealed class WindowsClipboardService : IDisposable
             _lastSeenText = text;
         }
 
-        var dispatcher = Application.Current?.Dispatcher;
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
         if (dispatcher is null)
         {
             return;
@@ -51,7 +51,7 @@ public sealed class WindowsClipboardService : IDisposable
         {
             try
             {
-                Clipboard.SetText(text);
+                System.Windows.Clipboard.SetText(text);
             }
             catch
             {
@@ -67,7 +67,7 @@ public sealed class WindowsClipboardService : IDisposable
             try
             {
                 await Task.Delay(500, token).ConfigureAwait(false);
-                var dispatcher = Application.Current?.Dispatcher;
+                var dispatcher = System.Windows.Application.Current?.Dispatcher;
                 if (dispatcher is null)
                 {
                     continue;
@@ -77,7 +77,7 @@ public sealed class WindowsClipboardService : IDisposable
                 {
                     try
                     {
-                        return Clipboard.ContainsText() ? Clipboard.GetText() : null;
+                        return System.Windows.Clipboard.ContainsText() ? System.Windows.Clipboard.GetText() : null;
                     }
                     catch
                     {

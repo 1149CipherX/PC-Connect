@@ -3,13 +3,17 @@ package com.pcconnect.android
 import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -140,79 +144,28 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.pcconnect.android.data.StreamQualityPreset
 import com.pcconnect.android.data.ThemeMode
+import com.pcconnect.android.data.ThemeStyle
+import com.pcconnect.android.model.CustomShortcut
 import com.pcconnect.android.model.DiscoveredPc
 import com.pcconnect.android.model.HostInputField
 import com.pcconnect.android.model.PcHost
+import com.pcconnect.android.model.TransportKind
+import com.pcconnect.android.network.BluetoothBondedPc
+import com.pcconnect.android.network.BluetoothTransportHelper
 import com.pcconnect.android.network.ConnectionState
 import com.pcconnect.android.network.LiveSessionSnapshot
+import com.pcconnect.android.phonehost.PhoneHostSnapshot
+import com.pcconnect.android.ui.BellIconButton
+import com.pcconnect.android.ui.EnhancedKeyboardControlCard
+import com.pcconnect.android.ui.HostsOverviewStrip
+import com.pcconnect.android.ui.LiveTelemetryCard
+import com.pcconnect.android.ui.NotificationCenterDialog
+import com.pcconnect.android.ui.PcConnectPalette
+import com.pcconnect.android.ui.PhoneOnWindowsCard
+import com.pcconnect.android.ui.StepListVisualCard
+import com.pcconnect.android.ui.ThemeCatalog
+import com.pcconnect.android.ui.ThemeStudioCard
 import kotlinx.coroutines.launch
-
-@Immutable
-private data class PcConnectPalette(
-    val isDark: Boolean,
-    val background: Color,
-    val surface: Color,
-    val surfaceAlt: Color,
-    val primary: Color,
-    val onPrimary: Color,
-    val secondary: Color,
-    val ink: Color,
-    val muted: Color,
-    val border: Color,
-    val navContainer: Color,
-    val navIndicator: Color,
-    val badgeBg: Color,
-    val badgeText: Color,
-    val onlineBg: Color,
-    val onlineText: Color,
-    val dangerBg: Color,
-    val dangerText: Color,
-    val logoContainerBg: Color,
-)
-
-private val LightPalette = PcConnectPalette(
-    isDark = false,
-    background = Color(0xFFF3F7FC),
-    surface = Color(0xFFFFFFFF),
-    surfaceAlt = Color(0xFFE9F0FA),
-    primary = Color(0xFF1459C6),
-    onPrimary = Color(0xFFFFFFFF),
-    secondary = Color(0xFF0097C7),
-    ink = Color(0xFF0F1B2D),
-    muted = Color(0xFF516178),
-    border = Color(0xFFCFDCEC),
-    navContainer = Color(0xFFFFFFFF),
-    navIndicator = Color(0xFFDCEAFE),
-    badgeBg = Color(0xFFE7EFF9),
-    badgeText = Color(0xFF1459C6),
-    onlineBg = Color(0xFFE5F8F0),
-    onlineText = Color(0xFF0E744B),
-    dangerBg = Color(0xFFFDF0EF),
-    dangerText = Color(0xFFB3382E),
-    logoContainerBg = Color(0xFFEAF2FC),
-)
-
-private val DarkPalette = PcConnectPalette(
-    isDark = true,
-    background = Color(0xFF080F1C),
-    surface = Color(0xFF0F1A2E),
-    surfaceAlt = Color(0xFF162540),
-    primary = Color(0xFF18C8FF),
-    onPrimary = Color(0xFF06131F),
-    secondary = Color(0xFF4F8BFF),
-    ink = Color(0xFFEAF3FF),
-    muted = Color(0xFF93A8C6),
-    border = Color(0xFF233858),
-    navContainer = Color(0xFF0C1526),
-    navIndicator = Color(0xFF193254),
-    badgeBg = Color(0xFF172B47),
-    badgeText = Color(0xFF4AD8FF),
-    onlineBg = Color(0xFF0E2B25),
-    onlineText = Color(0xFF4CE3A8),
-    dangerBg = Color(0xFF2B181E),
-    dangerText = Color(0xFFFF8C82),
-    logoContainerBg = Color(0xFF0D182A),
-)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -248,6 +201,8 @@ private fun PCConnectApp(viewModel: MainViewModel) {
     val state by viewModel.state.collectAsState()
     val session by viewModel.sessionState.collectAsState()
     val frame by viewModel.latestFrame.collectAsState()
+    val phoneHost by viewModel.phoneHostState.collectAsState()
+    val phoneAccessibilityReady by viewModel.phoneAccessibilityReady.collectAsState()
 
     val systemDark = isSystemInDarkTheme()
     val useDarkTheme = when (state.themeMode) {
@@ -255,7 +210,9 @@ private fun PCConnectApp(viewModel: MainViewModel) {
         ThemeMode.LIGHT -> false
         ThemeMode.DARK -> true
     }
-    val palette = rememberAnimatedPalette(if (useDarkTheme) DarkPalette else LightPalette)
+    val palette = rememberAnimatedPalette(
+        ThemeCatalog.paletteFor(state.themeStyle, useDarkTheme),
+    )
 
     val hostsScroll = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
     val sessionScroll = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
@@ -340,6 +297,10 @@ private fun PCConnectApp(viewModel: MainViewModel) {
                     AppBrandHeader(
                         palette = palette,
                         themeMode = state.themeMode,
+                        themeStyle = state.themeStyle,
+                        unreadNotifications = state.notifications.count { !it.isRead },
+                        connectionState = session.state,
+                        onOpenNotifications = viewModel::openNotificationCenter,
                         onCycleTheme = viewModel::cycleThemeMode,
                         onOpenWalkthrough = viewModel::openWalkthrough,
                     )
@@ -362,10 +323,20 @@ private fun PCConnectApp(viewModel: MainViewModel) {
                     discoveredPcs = state.discoveredPcs,
                     isScanningLan = state.isScanningLan,
                     scanStatusMessage = state.scanStatusMessage,
+                    sessionState = session.state,
+                    unreadAlerts = state.notifications.count { !it.isRead },
+                    compactLayout = state.compactLayout,
+                    phoneHost = phoneHost,
+                    phoneAccessibilityReady = phoneAccessibilityReady,
                     palette = palette,
                     scrollState = hostsScroll,
                     modifier = Modifier.padding(innerPadding),
                     onScanLan = viewModel::scanLan,
+                    onOpenBluetooth = viewModel::openBluetoothPicker,
+                    onRotatePhonePin = viewModel::rotatePhoneHostPin,
+                    onDecidePhoneViewer = viewModel::decidePhoneViewerRequest,
+                    onRevokePhoneViewer = viewModel::revokeVerifiedPhoneViewer,
+                    onToggleAutoApprovePhoneViewers = viewModel::setAutoApproveVerifiedViewers,
                     onSelectDiscovered = { discovered ->
                         val saved = viewModel.addOrSelectDiscoveredPc(discovered)
                         if (saved.isPaired) {
@@ -424,6 +395,7 @@ private fun PCConnectApp(viewModel: MainViewModel) {
                     experimentalLandscapeEnabled = state.experimentalLandscapeEnabled,
                     experimentalDirectTouchZoom = state.experimentalDirectTouchZoom,
                     streamQuality = state.streamQuality,
+                    customShortcuts = state.customShortcuts,
                     palette = palette,
                     scrollState = sessionScroll,
                     modifier = if (isLandscapeActive) Modifier.fillMaxSize() else Modifier.padding(innerPadding),
@@ -445,6 +417,10 @@ private fun PCConnectApp(viewModel: MainViewModel) {
                     onSendMouse = viewModel::sendMouse,
                     onSendKey = viewModel::sendKey,
                     onSendText = viewModel::sendUnicodeText,
+                    onTriggerCustomShortcut = viewModel::triggerCustomShortcut,
+                    onAddCustomShortcut = viewModel::addCustomShortcut,
+                    onRemoveCustomShortcut = viewModel::removeCustomShortcut,
+                    onResetCustomShortcuts = viewModel::resetCustomShortcuts,
                     onSendClipboard = { text ->
                         viewModel.onLocalClipboardChanged(text)
                         coroutineScope.launch {
@@ -487,6 +463,11 @@ private fun PCConnectApp(viewModel: MainViewModel) {
                     hostCount = state.hosts.size,
                     pairedCount = state.hosts.count { it.isPaired },
                     themeMode = state.themeMode,
+                    themeStyle = state.themeStyle,
+                    notificationsEnabled = state.notificationsEnabled,
+                    compactLayout = state.compactLayout,
+                    autoOpenSession = state.autoOpenSession,
+                    unreadAlerts = state.notifications.count { !it.isRead },
                     streamQuality = state.streamQuality,
                     session = session,
                     keepScreenAwake = state.keepScreenAwake,
@@ -496,6 +477,11 @@ private fun PCConnectApp(viewModel: MainViewModel) {
                     scrollState = settingsScroll,
                     modifier = Modifier.padding(innerPadding),
                     onSelectThemeMode = viewModel::setThemeMode,
+                    onSelectThemeStyle = viewModel::setThemeStyle,
+                    onToggleNotifications = viewModel::setNotificationsEnabled,
+                    onOpenNotificationCenter = viewModel::openNotificationCenter,
+                    onToggleCompactLayout = viewModel::setCompactLayout,
+                    onToggleAutoOpenSession = viewModel::setAutoOpenSession,
                     onSelectStreamQuality = viewModel::setStreamQuality,
                     onToggleScreenSharePaused = viewModel::toggleScreenSharePaused,
                     onToggleBatterySaver = viewModel::toggleBatterySaverMode,
@@ -559,6 +545,42 @@ private fun PCConnectApp(viewModel: MainViewModel) {
                         viewModel.selectSection(AppSection.HOSTS)
                         viewModel.scanLan()
                     },
+                )
+            }
+
+            if (state.showBluetoothPicker) {
+                BluetoothDevicesDialog(
+                    devices = state.bluetoothDevices,
+                    statusMessage = state.bluetoothMessage,
+                    needsPermission = state.bluetoothNeedsPermission,
+                    palette = palette,
+                    onRefresh = { ctx ->
+                        viewModel.applyBluetoothQueryResult(BluetoothTransportHelper.loadBondedDevices(ctx))
+                    },
+                    onSelectDevice = { device ->
+                        val saved = viewModel.addOrSelectBluetoothPc(device)
+                        if (saved.isPaired) {
+                            viewModel.connectHost(saved.id)
+                        } else {
+                            viewModel.openPairing(saved.id)
+                        }
+                    },
+                    onDismiss = viewModel::dismissBluetoothPicker,
+                )
+            }
+
+            if (state.showNotificationCenter) {
+                NotificationCenterDialog(
+                    notifications = state.notifications,
+                    notificationsEnabled = state.notificationsEnabled,
+                    palette = palette,
+                    onToggleOsNotifications = viewModel::setNotificationsEnabled,
+                    onClearAll = viewModel::clearNotifications,
+                    onOpenFix = { topic ->
+                        viewModel.dismissNotificationCenter()
+                        viewModel.openTroubleshoot(topic)
+                    },
+                    onDismiss = viewModel::dismissNotificationCenter,
                 )
             }
         }
@@ -653,15 +675,26 @@ private fun ApplySystemBarColors(palette: PcConnectPalette) {
 private fun AppBrandHeader(
     palette: PcConnectPalette,
     themeMode: ThemeMode,
+    themeStyle: ThemeStyle,
+    unreadNotifications: Int,
+    connectionState: ConnectionState,
+    onOpenNotifications: () -> Unit,
     onCycleTheme: () -> Unit,
     onOpenWalkthrough: () -> Unit,
 ) {
+    val dotColor = when (connectionState) {
+        ConnectionState.CONNECTED -> palette.onlineText
+        ConnectionState.CONNECTING, ConnectionState.AWAITING_HOST_APPROVAL -> palette.warningText
+        ConnectionState.ERROR -> palette.dangerText
+        ConnectionState.DISCONNECTED -> palette.muted.copy(alpha = 0.65f)
+    }
+
     Surface(color = palette.surface, tonalElevation = 0.dp) {
         Column(modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -673,7 +706,7 @@ private fun AppBrandHeader(
                         painter = painterResource(R.drawable.pc_connect_logo),
                         contentDescription = "PC Connect logo",
                         contentScale = ContentScale.Fit,
-                        modifier = Modifier.size(44.dp),
+                        modifier = Modifier.size(42.dp),
                     )
                     Spacer(Modifier.width(10.dp))
                     Column {
@@ -684,15 +717,30 @@ private fun AppBrandHeader(
                             color = palette.ink,
                             maxLines = 1,
                         )
-                        Text(
-                            text = "Android Client",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.muted,
-                            maxLines = 1,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+                            Text(
+                                text = themeStyle.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    BellIconButton(
+                        unreadCount = unreadNotifications,
+                        palette = palette,
+                        onClick = onOpenNotifications,
+                    )
                     OutlinedButton(
                         onClick = onOpenWalkthrough,
                         shape = RoundedCornerShape(50),
@@ -836,10 +884,20 @@ private fun HostsScreen(
     discoveredPcs: List<DiscoveredPc>,
     isScanningLan: Boolean,
     scanStatusMessage: String?,
+    sessionState: ConnectionState,
+    unreadAlerts: Int,
+    compactLayout: Boolean,
+    phoneHost: PhoneHostSnapshot,
+    phoneAccessibilityReady: Boolean,
     palette: PcConnectPalette,
     scrollState: ScrollState,
     modifier: Modifier = Modifier,
     onScanLan: () -> Unit,
+    onOpenBluetooth: () -> Unit,
+    onRotatePhonePin: () -> Unit,
+    onDecidePhoneViewer: (Boolean) -> Unit,
+    onRevokePhoneViewer: (String) -> Unit,
+    onToggleAutoApprovePhoneViewers: (Boolean) -> Unit,
     onSelectDiscovered: (DiscoveredPc) -> Unit,
     onAddHost: () -> Unit,
     onEditHost: (PcHost) -> Unit,
@@ -852,10 +910,18 @@ private fun HostsScreen(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(scrollState)
-            .padding(20.dp),
+            .padding(if (compactLayout) 14.dp else 20.dp),
     ) {
         HeroLogoCard(palette = palette)
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(12.dp))
+        HostsOverviewStrip(
+            totalCount = hosts.size,
+            pairedCount = hosts.count { it.isPaired },
+            unreadAlerts = unreadAlerts,
+            sessionState = sessionState,
+            palette = palette,
+        )
+        Spacer(Modifier.height(14.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -879,13 +945,22 @@ private fun HostsScreen(
                 }
             }
             OutlinedButton(
-                onClick = onAddHost,
+                onClick = onOpenBluetooth,
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, palette.border.copy(alpha = 0.78f)),
                 modifier = Modifier.weight(1f),
             ) {
-                Text("Add manually", fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                Text("Bluetooth", fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
             }
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = onAddHost,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, palette.border.copy(alpha = 0.68f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Add Wi-Fi IP manually", fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
         }
 
         AnimatedVisibility(
@@ -1008,15 +1083,27 @@ private fun HostsScreen(
                 HostCard(
                     host = host,
                     isSelected = host.id == selectedHostId,
+                    compactLayout = compactLayout,
                     palette = palette,
                     onPrimaryAction = { onPairOrConnect(host) },
                     onEdit = { onEditHost(host) },
                     onUnpair = { onUnpairHost(host) },
                     onRemove = { onRemoveHost(host.id) },
                 )
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(if (compactLayout) 8.dp else 12.dp))
             }
         }
+
+        Spacer(Modifier.height(16.dp))
+        PhoneOnWindowsCard(
+            phoneHost = phoneHost,
+            accessibilityReady = phoneAccessibilityReady,
+            palette = palette,
+            onRotatePin = onRotatePhonePin,
+            onDecideViewer = onDecidePhoneViewer,
+            onRevokeViewer = onRevokePhoneViewer,
+            onToggleAutoApprove = onToggleAutoApprovePhoneViewers,
+        )
     }
 }
 
@@ -1026,7 +1113,7 @@ private fun HeroLogoCard(palette: PcConnectPalette) {
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = palette.surface),
-        border = BorderStroke(1.dp, palette.border.copy(alpha = 0.72f)),
+        border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.28f)),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -1036,22 +1123,36 @@ private fun HeroLogoCard(palette: PcConnectPalette) {
                 painter = painterResource(R.drawable.pc_connect_logo),
                 contentDescription = "PC Connect Neon Tech Logo",
                 contentScale = ContentScale.Fit,
-                modifier = Modifier.size(72.dp),
+                modifier = Modifier.size(68.dp),
             )
             Spacer(Modifier.width(14.dp))
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = "Control your Windows PC",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     color = palette.ink,
                 )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "Pair with a 6-digit PIN for encrypted desktop touch, battery-saver control, file saving, and audio.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.muted,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf("Wi-Fi TLS", "Bluetooth", "Touch", "Files").forEach { tag ->
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = palette.badgeBg,
+                        ) {
+                            Text(
+                                text = tag,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.badgeText,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -1061,6 +1162,7 @@ private fun HeroLogoCard(palette: PcConnectPalette) {
 private fun HostCard(
     host: PcHost,
     isSelected: Boolean,
+    compactLayout: Boolean,
     palette: PcConnectPalette,
     onPrimaryAction: () -> Unit,
     onEdit: () -> Unit,
@@ -1073,51 +1175,86 @@ private fun HostCard(
         modifier = Modifier
             .fillMaxWidth()
             .animateContentSize(tween(240, easing = FastOutSlowInEasing)),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(if (compactLayout) 16.dp else 20.dp),
         colors = CardDefaults.cardColors(containerColor = palette.surface),
         border = BorderStroke(
             width = if (isSelected) 1.5.dp else 1.dp,
             color = if (isSelected) palette.primary else palette.border.copy(alpha = 0.72f),
         ),
     ) {
-        Column(Modifier.padding(16.dp)) {
+        Column(Modifier.padding(if (compactLayout) 12.dp else 16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Top,
             ) {
                 Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                    Text(
-                        text = host.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.height(3.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (host.isPaired) palette.onlineText else palette.warningText,
+                                ),
+                        )
+                        Text(
+                            text = host.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
                     Text(
                         text = host.endpointLabel(),
                         color = palette.muted,
-                        style = MaterialTheme.typography.bodyMedium.merge(
+                        style = MaterialTheme.typography.bodySmall.merge(
                             TextStyle(fontFeatureSettings = "tnum"),
                         ),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = if (host.isPaired) palette.onlineBg else palette.surfaceAlt,
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(
-                        text = if (host.isPaired) "Paired" else "Unpaired",
-                        color = if (host.isPaired) palette.onlineText else palette.muted,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (host.isPaired) palette.onlineBg else palette.warningBg,
+                    ) {
+                        Text(
+                            text = if (host.isPaired) "Paired" else "PIN Needed",
+                            color = if (host.isPaired) palette.onlineText else palette.warningText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (host.transport == TransportKind.BLUETOOTH) {
+                            palette.secondary.copy(alpha = 0.16f)
+                        } else {
+                            palette.badgeBg
+                        },
+                    ) {
+                        Text(
+                            text = if (host.transport == TransportKind.BLUETOOTH) "Bluetooth" else "Wi-Fi TLS",
+                            color = if (host.transport == TransportKind.BLUETOOTH) palette.secondary else palette.badgeText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
                 }
             }
 
@@ -1130,20 +1267,38 @@ private fun HostCard(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = "Control port: ${host.effectiveControlPort()} · Media port: ${host.mediaPort}",
-                            style = MaterialTheme.typography.labelSmall.merge(
-                                TextStyle(fontFeatureSettings = "tnum"),
-                            ),
-                            color = palette.muted,
-                        )
-                        Text(
-                            text = host.shortFingerprint()?.let { "TLS SHA-256: $it" }
-                                ?: "Not paired yet. Enter the 6-digit PIN from your PC to pin its TLS certificate.",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = if (host.isPaired) FontFamily.Monospace else FontFamily.Default,
-                            color = palette.ink,
-                        )
+                        if (host.transport == TransportKind.BLUETOOTH) {
+                            Text(
+                                text = "Transport: Bluetooth RFCOMM · Control-first (no Wi-Fi)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.muted,
+                            )
+                            Text(
+                                text = if (host.isPaired) {
+                                    "Verified once with 6-digit PIN (${host.bluetoothAddress ?: host.address})"
+                                } else {
+                                    "Not paired yet. Enter the 6-digit PIN from Windows Host to connect over Bluetooth."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = if (host.isPaired) FontFamily.Monospace else FontFamily.Default,
+                                color = palette.ink,
+                            )
+                        } else {
+                            Text(
+                                text = "Control port: ${host.effectiveControlPort()} · Media port: ${host.mediaPort}",
+                                style = MaterialTheme.typography.labelSmall.merge(
+                                    TextStyle(fontFeatureSettings = "tnum"),
+                                ),
+                                color = palette.muted,
+                            )
+                            Text(
+                                text = host.shortFingerprint()?.let { "TLS SHA-256: $it" }
+                                    ?: "Not paired yet. Enter the 6-digit PIN from your PC to pin its TLS certificate.",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = if (host.isPaired) FontFamily.Monospace else FontFamily.Default,
+                                color = palette.ink,
+                            )
+                        }
                     }
                 }
             }
@@ -1167,12 +1322,14 @@ private fun HostCard(
                 ) {
                     Text(if (expanded) "Hide" else "Details", maxLines = 1, softWrap = false)
                 }
-                OutlinedButton(
-                    onClick = onEdit,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, palette.border.copy(alpha = 0.72f)),
-                ) {
-                    Text("Edit", maxLines = 1, softWrap = false)
+                if (host.transport != TransportKind.BLUETOOTH) {
+                    OutlinedButton(
+                        onClick = onEdit,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, palette.border.copy(alpha = 0.72f)),
+                    ) {
+                        Text("Edit", maxLines = 1, softWrap = false)
+                    }
                 }
             }
 
@@ -1222,6 +1379,7 @@ private fun SessionScreen(
     experimentalLandscapeEnabled: Boolean,
     experimentalDirectTouchZoom: Boolean,
     streamQuality: StreamQualityPreset,
+    customShortcuts: List<CustomShortcut>,
     palette: PcConnectPalette,
     scrollState: ScrollState,
     modifier: Modifier = Modifier,
@@ -1243,6 +1401,10 @@ private fun SessionScreen(
     onSendMouse: (String, Double?, Double?, Int, Int) -> Unit,
     onSendKey: (Int, Boolean, Boolean, Boolean, Boolean) -> Unit,
     onSendText: (String) -> Unit,
+    onTriggerCustomShortcut: (CustomShortcut) -> Unit,
+    onAddCustomShortcut: (String, Int, String, Boolean, Boolean, Boolean, Boolean) -> Unit,
+    onRemoveCustomShortcut: (String) -> Unit,
+    onResetCustomShortcuts: () -> Unit,
     onSendClipboard: (String) -> Unit,
     onOpenHosts: () -> Unit,
     onOpenTroubleshoot: (String?) -> Unit,
@@ -1255,6 +1417,7 @@ private fun SessionScreen(
     var ctrlMod by rememberSaveable { mutableStateOf(false) }
     var altMod by rememberSaveable { mutableStateOf(false) }
     var shiftMod by rememberSaveable { mutableStateOf(false) }
+    var winMod by rememberSaveable { mutableStateOf(false) }
 
     val isConnected = session.state == ConnectionState.CONNECTED
     val isBusy = session.state == ConnectionState.CONNECTING ||
@@ -1381,12 +1544,20 @@ private fun SessionScreen(
                     .padding(12.dp)
                     .imePadding(),
             ) {
-                KeyboardControlCard(
+                EnhancedKeyboardControlCard(
                     textBuffer = textBuffer,
                     ctrlMod = ctrlMod,
                     altMod = altMod,
                     shiftMod = shiftMod,
-                    palette = DarkPalette,
+                    winMod = winMod,
+                    customShortcuts = customShortcuts,
+                    palette = palette,
+                    inputWarning = when {
+                        !isConnected -> "Connect to PC first to send keys & shortcuts."
+                        isViewOnly -> "View-Only Lock is ON — tap View-Only On / Unlock to allow shortcuts."
+                        !session.capabilities.inputAllowed -> "Mouse & keyboard is unchecked on Windows Host."
+                        else -> null
+                    },
                     onTextChange = { textBuffer = it },
                     onSendTyped = {
                         if (textBuffer.isNotEmpty()) {
@@ -1397,11 +1568,16 @@ private fun SessionScreen(
                     onToggleCtrl = { ctrlMod = !ctrlMod },
                     onToggleAlt = { altMod = !altMod },
                     onToggleShift = { shiftMod = !shiftMod },
+                    onToggleWin = { winMod = !winMod },
                     onSendVirtualKey = { vk ->
-                        onSendKey(vk, shiftMod, ctrlMod, altMod, false)
-                        ctrlMod = false; altMod = false; shiftMod = false
+                        onSendKey(vk, shiftMod, ctrlMod, altMod, winMod)
+                        ctrlMod = false; altMod = false; shiftMod = false; winMod = false
                     },
                     onSendShortcut = { vk, s, c, a, m -> onSendKey(vk, s, c, a, m) },
+                    onTriggerCustomShortcut = onTriggerCustomShortcut,
+                    onAddCustomShortcut = onAddCustomShortcut,
+                    onRemoveCustomShortcut = onRemoveCustomShortcut,
+                    onResetCustomShortcuts = onResetCustomShortcuts,
                 )
             }
         }
@@ -1463,75 +1639,12 @@ private fun SessionScreen(
 
             Spacer(Modifier.height(10.dp))
 
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = if (isConnected) palette.onlineBg else palette.surface,
-                border = BorderStroke(1.dp, palette.border.copy(alpha = 0.72f)),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                        Box(
-                            modifier = Modifier
-                                .size(9.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when (session.state) {
-                                        ConnectionState.CONNECTED -> palette.onlineText
-                                        ConnectionState.ERROR -> palette.dangerText
-                                        ConnectionState.CONNECTING,
-                                        ConnectionState.AWAITING_HOST_APPROVAL -> palette.primary
-                                        ConnectionState.DISCONNECTED -> palette.muted
-                                    },
-                                ),
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        val extraFlags = buildList {
-                            if (session.isScreenSharePaused) add("No Video")
-                            if (session.isBatterySaverMode) add("Battery Saver")
-                            if (isViewOnly) add("View-Only")
-                        }.joinToString(" · ")
-                        val line = if (extraFlags.isNotEmpty() && isConnected) {
-                            "${session.statusMessage} ($extraFlags)"
-                        } else {
-                            session.statusMessage
-                        }
-                        Text(
-                            text = line,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isConnected) palette.onlineText else palette.ink,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (isConnected) {
-                        val metrics = buildList {
-                            if (!session.isScreenSharePaused && session.frameWidth > 0) {
-                                add("${session.frameWidth}×${session.frameHeight}")
-                            }
-                            if (!session.isScreenSharePaused && session.fps > 0) add("${session.fps}fps")
-                            session.latencyMs?.let { add("${it}ms") }
-                        }.joinToString(" · ")
-                        if (metrics.isNotEmpty()) {
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = metrics,
-                                style = MaterialTheme.typography.labelSmall.merge(
-                                    TextStyle(fontFeatureSettings = "tnum"),
-                                ),
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.onlineText,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                }
-            }
+            LiveTelemetryCard(
+                session = session,
+                isViewOnly = isViewOnly,
+                isTouchpadMode = isTouchpadMode,
+                palette = palette,
+            )
 
             if (session.state == ConnectionState.ERROR && host != null) {
                 Spacer(Modifier.height(10.dp))
@@ -1576,6 +1689,34 @@ private fun SessionScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        val isBluetoothSession = session.isBluetoothTransport || host?.transport == TransportKind.BLUETOOTH
+        if (isBluetoothSession && !isFullscreen) {
+            Spacer(Modifier.height(10.dp))
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = palette.surfaceAlt,
+                border = BorderStroke(1.dp, palette.border.copy(alpha = 0.72f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "Bluetooth Mode Note",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.primary,
+                    )
+                    Text(
+                        text = "Best for Mouse, Trackpad, Keyboard, Shortcuts & Clipboard without Wi-Fi. Audio is off and video preview is capped (~4 fps, low res) due to Bluetooth bandwidth — keep Pause Video on to save battery.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                    )
                 }
             }
         }
@@ -1676,9 +1817,19 @@ private fun SessionScreen(
                 label = { Text(if (isViewOnly) "View-Only On" else "Input On", maxLines = 1) },
             )
             FilterChip(
-                selected = session.isAudioStreamingEnabled && session.capabilities.audioAllowed,
+                selected = !isBluetoothSession && session.isAudioStreamingEnabled && session.capabilities.audioAllowed,
+                enabled = !isBluetoothSession,
                 onClick = onToggleAudioStreaming,
-                label = { Text(if (session.isAudioStreamingEnabled) "Audio On" else "Audio Off", maxLines = 1) },
+                label = {
+                    Text(
+                        text = when {
+                            isBluetoothSession -> "Audio (Wi-Fi only)"
+                            session.isAudioStreamingEnabled -> "Audio On"
+                            else -> "Audio Off"
+                        },
+                        maxLines = 1,
+                    )
+                },
             )
             FilterChip(
                 selected = false,
@@ -1708,10 +1859,20 @@ private fun SessionScreen(
                     shape = RoundedCornerShape(10.dp),
                 ) { Text("Left Click", maxLines = 1, softWrap = false) }
                 OutlinedButton(
+                    onClick = { onSendMouse("dblclick", null, null, 0, 0) },
+                    enabled = !isViewOnly,
+                    shape = RoundedCornerShape(10.dp),
+                ) { Text("2× Click", maxLines = 1, softWrap = false) }
+                OutlinedButton(
                     onClick = { onSendMouse("click", null, null, 1, 0) },
                     enabled = !isViewOnly,
                     shape = RoundedCornerShape(10.dp),
                 ) { Text("Right Click", maxLines = 1, softWrap = false) }
+                OutlinedButton(
+                    onClick = { onSendMouse("click", null, null, 2, 0) },
+                    enabled = !isViewOnly,
+                    shape = RoundedCornerShape(10.dp),
+                ) { Text("Mid Click", maxLines = 1, softWrap = false) }
                 OutlinedButton(
                     onClick = { onSendMouse("scroll", null, null, 0, 240) },
                     enabled = !isViewOnly,
@@ -1763,12 +1924,20 @@ private fun SessionScreen(
         ) {
             Column {
                 Spacer(Modifier.height(10.dp))
-                KeyboardControlCard(
+                EnhancedKeyboardControlCard(
                     textBuffer = textBuffer,
                     ctrlMod = ctrlMod,
                     altMod = altMod,
                     shiftMod = shiftMod,
+                    winMod = winMod,
+                    customShortcuts = customShortcuts,
                     palette = palette,
+                    inputWarning = when {
+                        !isConnected -> "Connect to PC first to send keys & shortcuts."
+                        isViewOnly -> "View-Only Lock is ON — tap View-Only On / Unlock to allow shortcuts."
+                        !session.capabilities.inputAllowed -> "Mouse & keyboard is unchecked on Windows Host."
+                        else -> null
+                    },
                     onTextChange = { textBuffer = it },
                     onSendTyped = {
                         if (textBuffer.isNotEmpty()) {
@@ -1779,15 +1948,21 @@ private fun SessionScreen(
                     onToggleCtrl = { ctrlMod = !ctrlMod },
                     onToggleAlt = { altMod = !altMod },
                     onToggleShift = { shiftMod = !shiftMod },
+                    onToggleWin = { winMod = !winMod },
                     onSendVirtualKey = { vk ->
-                        onSendKey(vk, shiftMod, ctrlMod, altMod, false)
+                        onSendKey(vk, shiftMod, ctrlMod, altMod, winMod)
                         ctrlMod = false
                         altMod = false
                         shiftMod = false
+                        winMod = false
                     },
                     onSendShortcut = { vk, s, c, a, m ->
                         onSendKey(vk, s, c, a, m)
                     },
+                    onTriggerCustomShortcut = onTriggerCustomShortcut,
+                    onAddCustomShortcut = onAddCustomShortcut,
+                    onRemoveCustomShortcut = onRemoveCustomShortcut,
+                    onResetCustomShortcuts = onResetCustomShortcuts,
                 )
             }
         }
@@ -2260,90 +2435,15 @@ private fun RemoteDesktopCanvas(
 }
 
 @Composable
-private fun KeyboardControlCard(
-    textBuffer: String,
-    ctrlMod: Boolean,
-    altMod: Boolean,
-    shiftMod: Boolean,
-    palette: PcConnectPalette,
-    onTextChange: (String) -> Unit,
-    onSendTyped: () -> Unit,
-    onToggleCtrl: () -> Unit,
-    onToggleAlt: () -> Unit,
-    onToggleShift: () -> Unit,
-    onSendVirtualKey: (Int) -> Unit,
-    onSendShortcut: (Int, Boolean, Boolean, Boolean, Boolean) -> Unit,
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = palette.surface),
-        border = BorderStroke(1.dp, palette.border.copy(alpha = 0.72f)),
-    ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                text = "Keyboard & quick shortcuts",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                color = palette.ink,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedTextField(
-                    value = textBuffer,
-                    onValueChange = onTextChange,
-                    label = { Text("Type text to send") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { onSendTyped() }),
-                    modifier = Modifier.weight(1f),
-                )
-                Button(onClick = onSendTyped, shape = RoundedCornerShape(10.dp)) {
-                    Text("Send", maxLines = 1, softWrap = false)
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                FilterChip(selected = ctrlMod, onClick = onToggleCtrl, label = { Text("Ctrl", maxLines = 1) })
-                FilterChip(selected = altMod, onClick = onToggleAlt, label = { Text("Alt", maxLines = 1) })
-                FilterChip(selected = shiftMod, onClick = onToggleShift, label = { Text("Shift", maxLines = 1) })
-                OutlinedButton(onClick = { onSendShortcut(0x5B, false, false, false, false) }) { Text("Win", maxLines = 1) }
-                OutlinedButton(onClick = { onSendVirtualKey(0x1B) }) { Text("Esc", maxLines = 1) }
-                OutlinedButton(onClick = { onSendVirtualKey(0x09) }) { Text("Tab", maxLines = 1) }
-                OutlinedButton(onClick = { onSendVirtualKey(0x08) }) { Text("Bksp", maxLines = 1) }
-                OutlinedButton(onClick = { onSendVirtualKey(0x0D) }) { Text("Enter", maxLines = 1) }
-                OutlinedButton(onClick = { onSendVirtualKey(0x25) }) { Text("←", maxLines = 1) }
-                OutlinedButton(onClick = { onSendVirtualKey(0x26) }) { Text("↑", maxLines = 1) }
-                OutlinedButton(onClick = { onSendVirtualKey(0x28) }) { Text("↓", maxLines = 1) }
-                OutlinedButton(onClick = { onSendVirtualKey(0x27) }) { Text("→", maxLines = 1) }
-                OutlinedButton(onClick = { onSendVirtualKey(0x2E) }) { Text("Del", maxLines = 1) }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                OutlinedButton(onClick = { onSendShortcut(0x09, false, false, true, false) }) { Text("Alt+Tab", maxLines = 1, softWrap = false) }
-                OutlinedButton(onClick = { onSendShortcut(0x44, false, false, false, true) }) { Text("Win+D", maxLines = 1, softWrap = false) }
-                OutlinedButton(onClick = { onSendShortcut(0x43, false, true, false, false) }) { Text("Ctrl+C", maxLines = 1, softWrap = false) }
-                OutlinedButton(onClick = { onSendShortcut(0x56, false, true, false, false) }) { Text("Ctrl+V", maxLines = 1, softWrap = false) }
-                OutlinedButton(onClick = { onSendShortcut(0x5A, false, true, false, false) }) { Text("Ctrl+Z", maxLines = 1, softWrap = false) }
-                OutlinedButton(onClick = { onSendShortcut(0x1B, true, true, false, false) }) { Text("Task Mgr", maxLines = 1, softWrap = false) }
-                OutlinedButton(onClick = { onSendShortcut(0x73, false, false, true, false) }) { Text("Alt+F4", maxLines = 1, softWrap = false) }
-            }
-        }
-    }
-}
-
-@Composable
 private fun SettingsScreen(
     hostCount: Int,
     pairedCount: Int,
     themeMode: ThemeMode,
+    themeStyle: ThemeStyle,
+    notificationsEnabled: Boolean,
+    compactLayout: Boolean,
+    autoOpenSession: Boolean,
+    unreadAlerts: Int,
     streamQuality: StreamQualityPreset,
     session: LiveSessionSnapshot,
     keepScreenAwake: Boolean,
@@ -2353,6 +2453,11 @@ private fun SettingsScreen(
     scrollState: ScrollState,
     modifier: Modifier = Modifier,
     onSelectThemeMode: (ThemeMode) -> Unit,
+    onSelectThemeStyle: (ThemeStyle) -> Unit,
+    onToggleNotifications: (Boolean) -> Unit,
+    onOpenNotificationCenter: () -> Unit,
+    onToggleCompactLayout: (Boolean) -> Unit,
+    onToggleAutoOpenSession: (Boolean) -> Unit,
     onSelectStreamQuality: (StreamQualityPreset) -> Unit,
     onToggleScreenSharePaused: () -> Unit,
     onToggleBatterySaver: () -> Unit,
@@ -2375,14 +2480,82 @@ private fun SettingsScreen(
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
         )
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
         Text(
-            text = "Settings",
+            text = "Customize & Settings",
             style = MaterialTheme.typography.headlineMedium,
             fontWeight = FontWeight.Bold,
             color = palette.ink,
         )
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(16.dp))
+
+        ThemeStudioCard(
+            themeMode = themeMode,
+            themeStyle = themeStyle,
+            palette = palette,
+            onSelectThemeMode = onSelectThemeMode,
+            onSelectThemeStyle = onSelectThemeStyle,
+        )
+
+        Spacer(Modifier.height(12.dp))
+
+        // Notifications & Workspace Customization
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = palette.surface),
+            border = BorderStroke(1.dp, palette.secondary.copy(alpha = 0.4f)),
+        ) {
+            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Notifications & workspace",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.ink,
+                    )
+                    OutlinedButton(
+                        onClick = onOpenNotificationCenter,
+                        shape = RoundedCornerShape(50),
+                    ) {
+                        Text(
+                            text = if (unreadAlerts > 0) "Alerts ($unreadAlerts)" else "Activity Feed",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+                SettingToggleRow(
+                    title = "Live status & alert notifications",
+                    subtitle = "Shows active connection metrics, file save confirmations, and error alerts in Android notifications.",
+                    checked = notificationsEnabled,
+                    palette = palette,
+                    onCheckedChange = onToggleNotifications,
+                )
+                HorizontalDivider(color = palette.border.copy(alpha = 0.5f))
+                SettingToggleRow(
+                    title = "Auto-open Session on connect",
+                    subtitle = "Jumps straight to Remote Session when connecting to a paired PC.",
+                    checked = autoOpenSession,
+                    palette = palette,
+                    onCheckedChange = onToggleAutoOpenSession,
+                )
+                HorizontalDivider(color = palette.border.copy(alpha = 0.5f))
+                SettingToggleRow(
+                    title = "Compact host cards",
+                    subtitle = "Tighter card spacing so more saved PCs fit on screen.",
+                    checked = compactLayout,
+                    palette = palette,
+                    onCheckedChange = onToggleCompactLayout,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
 
         // Battery & Power Optimization
         Card(
@@ -2486,48 +2659,6 @@ private fun SettingsScreen(
                     palette = palette,
                     onCheckedChange = onToggleExperimentalDirectTouchZoom,
                 )
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(20.dp),
-            colors = CardDefaults.cardColors(containerColor = palette.surface),
-            border = BorderStroke(1.dp, palette.border.copy(alpha = 0.72f)),
-        ) {
-            Column(Modifier.padding(18.dp)) {
-                Text(
-                    text = "Appearance",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.ink,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "Switch between System, Light, and Dark mode.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = palette.muted,
-                )
-                Spacer(Modifier.height(12.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    ThemeMode.entries.forEach { mode ->
-                        FilterChip(
-                            selected = themeMode == mode,
-                            onClick = { onSelectThemeMode(mode) },
-                            label = { Text(mode.label, fontWeight = FontWeight.SemiBold, maxLines = 1) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = palette.badgeBg,
-                                selectedLabelColor = palette.badgeText,
-                            ),
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
             }
         }
 
@@ -2675,7 +2806,7 @@ private val WALKTHROUGH_STEPS = listOf(
     WalkthroughStepData(
         badge = "1 / 5 · DISCOVERY",
         title = "Scan LAN & verify identity",
-        summary = "Start the Windows Host on your PC, then tap Scan LAN to discover it over UDP 48250 with its TLS SHA-256 fingerprint.",
+        summary = "Start the Windows Host on your PC, then tap Scan LAN (Wi-Fi) or Bluetooth to connect with verified pairing.",
         highlight = "Security: Compare the short SHA-256 fingerprint with the Windows Host before trusting.",
     ),
     WalkthroughStepData(
@@ -3234,35 +3365,41 @@ private fun TroubleshootScreen(
                     }
 
                     if (isExpanded) {
-                        Spacer(Modifier.height(8.dp))
-                        val stepsText = when (topic) {
-                            TroubleshootTopic.LAN_DISCOVERY ->
-                                "1. Open PC Connect Windows Host and click Start host (green Online status).\n" +
-                                    "2. Confirm phone and PC are on the same Wi-Fi (not guest isolation or VPN).\n" +
-                                    "3. On Windows Host click Troubleshoot -> Copy firewall command and run in Admin PowerShell to open UDP 48250 & TCP 48251-48252."
-                            TroubleshootTopic.CONNECTION_ERROR ->
-                                "1. If the PC's router IP changed, tap Scan LAN to update the saved IP automatically.\n" +
-                                    "2. Check that Windows Host is Online and no duplicate Host window is holding ports 48250-48252.\n" +
-                                    "3. Use Test Connection above to verify TCP & TLS reachability."
-                            TroubleshootTopic.PAIRING_AUTH ->
-                                "1. Enter the current 6-digit PIN shown on Windows and click Accept on the PC.\n" +
-                                    "2. Once verified, your phone reconnects automatically without repeat prompts.\n" +
-                                    "3. If you revoked this phone on Windows or reinstalled the host, tap Re-pair PC to pin the new TLS key."
-                            TroubleshootTopic.PERFORMANCE_TOUCH ->
-                                "1. Tap Battery Saver or Pause Video (No Video) in Session to cut Wi-Fi & CPU drain.\n" +
-                                    "2. In Direct Touch, pinch with two fingers (1×-3×) to tap tiny Windows buttons.\n" +
-                                    "3. If clicks are blocked, check that View-Only is Off on Android and Mouse & keyboard is checked on Windows."
-                            TroubleshootTopic.FILE_SAVE ->
-                                "1. Confirm File save to phone is checked on the Windows Host dashboard.\n" +
-                                    "2. Use Send file to phone on Windows or Save from PC in Session (files up to 150 MB).\n" +
-                                    "3. Saved files appear in your phone's Downloads/PC Connect folder after SHA-256 verification."
-                        }
-                        Text(
-                            text = stepsText,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.muted,
-                        )
                         Spacer(Modifier.height(10.dp))
+                        val steps = when (topic) {
+                            TroubleshootTopic.LAN_DISCOVERY -> listOf(
+                                "Open PC Connect Windows Host and click Start host (green Online status).",
+                                "Confirm phone and PC are on the same Wi-Fi (not guest isolation or VPN).",
+                                "On Windows Host click Troubleshoot -> Copy firewall command and run in Admin PowerShell for UDP 48250 & TCP 48251-48252.",
+                            )
+                            TroubleshootTopic.CONNECTION_ERROR -> listOf(
+                                "If the PC router IP changed, tap Scan LAN to refresh automatically.",
+                                "Confirm Windows Host is Online and no duplicate Host window holds ports 48250-48252.",
+                                "Use Test Connection above to verify TCP & TLS or Bluetooth RFCOMM reachability.",
+                                "For Bluetooth mode: pair phone & PC in system Bluetooth Settings first, keep Windows Host started, and grant Bluetooth permissions.",
+                            )
+                            TroubleshootTopic.PAIRING_AUTH -> listOf(
+                                "Enter the current 6-digit PIN shown on Windows and click Accept on the PC.",
+                                "Once verified, your phone reconnects automatically without repeat prompts.",
+                                "If revoked on Windows or reinstalled, tap Re-pair PC to pin the new TLS key.",
+                            )
+                            TroubleshootTopic.PERFORMANCE_TOUCH -> listOf(
+                                "Tap Battery Saver or Pause Video in Session to reduce Wi-Fi & CPU drain.",
+                                "In Direct Touch, pinch with two fingers (1×–3×) for precise small targets.",
+                                "If clicks are blocked, check View-Only is Off on Android and Mouse & keyboard is checked on Windows.",
+                            )
+                            TroubleshootTopic.FILE_SAVE -> listOf(
+                                "Confirm File save to phone is checked on the Windows Host dashboard.",
+                                "Use Send file to phone on Windows or Save from PC in Session (up to 150 MB).",
+                                "Saved files land in Downloads/PC Connect after SHA-256 checksum verification.",
+                            )
+                        }
+                        StepListVisualCard(
+                            steps = steps,
+                            accentColor = palette.primary,
+                            palette = palette,
+                        )
+                        Spacer(Modifier.height(12.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3414,6 +3551,175 @@ private fun AddOrEditHostDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel", maxLines = 1, softWrap = false) }
+        },
+    )
+}
+
+@Composable
+private fun BluetoothDevicesDialog(
+    devices: List<BluetoothBondedPc>,
+    statusMessage: String?,
+    needsPermission: Boolean,
+    palette: PcConnectPalette,
+    onRefresh: (Context) -> Unit,
+    onSelectDevice: (BluetoothBondedPc) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        onRefresh(context)
+    }
+
+    LaunchedEffect(Unit) {
+        val perms = BluetoothTransportHelper.requiredRuntimePermissions()
+        if (perms.isNotEmpty() && !BluetoothTransportHelper.hasBluetoothPermission(context)) {
+            permissionLauncher.launch(perms)
+        } else {
+            onRefresh(context)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.surface,
+        titleContentColor = palette.ink,
+        textContentColor = palette.ink,
+        title = { Text("Connect via Bluetooth") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.surfaceAlt,
+                    border = BorderStroke(1.dp, palette.border.copy(alpha = 0.72f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "Note when using Bluetooth",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.primary,
+                        )
+                        Text(
+                            text = "• Best for Mouse, Trackpad, Keyboard, Shortcuts, Clipboard & small files when Wi-Fi isn't available.\n" +
+                                "• Screen sharing starts paused (Control-Only) and audio is off; optional video preview is capped (~4 fps, low res) due to Bluetooth bandwidth (~1–2 Mbps).\n" +
+                                "• First pair your phone and Windows PC once in system Bluetooth Settings, and keep Windows Host running.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.muted,
+                        )
+                    }
+                }
+
+                if (needsPermission) {
+                    val perms = BluetoothTransportHelper.requiredRuntimePermissions()
+                    Button(
+                        onClick = {
+                            if (perms.isNotEmpty()) {
+                                permissionLauncher.launch(perms)
+                            } else {
+                                onRefresh(context)
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Grant Bluetooth Permission", maxLines = 1, softWrap = false)
+                    }
+                }
+
+                if (!statusMessage.isNullOrBlank()) {
+                    Text(
+                        text = statusMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                    )
+                }
+
+                if (devices.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        devices.forEach { device ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = palette.background,
+                                border = BorderStroke(1.dp, palette.border.copy(alpha = 0.65f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                        Text(
+                                            text = device.name,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.ink,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = device.address,
+                                            style = MaterialTheme.typography.labelSmall.merge(
+                                                TextStyle(fontFeatureSettings = "tnum"),
+                                            ),
+                                            color = palette.muted,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    Button(
+                                        onClick = { onSelectDevice(device) },
+                                        shape = RoundedCornerShape(10.dp),
+                                    ) {
+                                        Text("Select", maxLines = 1, softWrap = false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { onRefresh(context) },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Refresh", maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("BT Settings", maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", maxLines = 1, softWrap = false)
+            }
         },
     )
 }

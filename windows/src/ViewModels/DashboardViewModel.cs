@@ -29,8 +29,13 @@ public sealed class PendingRequestItem
 public sealed class DashboardViewModel : INotifyPropertyChanged
 {
     private readonly PcConnectHostEngine _engine;
-    private readonly Action<bool>? _onThemeChanged;
+    private readonly Action<HostThemeStyle, bool>? _onThemeChanged;
+    private readonly Action<string, string, bool>? _onNotify;
+    private readonly Action? _onOpenPhoneViewer;
     private readonly Dispatcher? _dispatcher;
+    private readonly HashSet<string> _notifiedRequestIds = new();
+    private string? _lastActiveDeviceName;
+    private int _lastPairedCount = -1;
 
     private bool _isHostRunning;
     private string _hostStatus = "Offline";
@@ -45,24 +50,40 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     private bool _hasActiveSession;
     private bool _isRefreshing;
     private bool _isDarkTheme;
+    private HostThemeStyle _themeStyle = HostThemeStyle.NeonTech;
+    private bool _notificationsEnabled = true;
+    private bool _hasNotificationBanner;
+    private string _notificationTitle = string.Empty;
+    private string _notificationBody = string.Empty;
     private string _copyPinLabel = "Copy PIN";
     private string _copyFingerprintLabel = "Copy fingerprint";
     private string _copyFirewallLabel = "Copy firewall command";
+    private string _bluetoothStatus = "Bluetooth offline";
     private bool _showTroubleshootPanel;
 
-    public DashboardViewModel(PcConnectHostEngine engine, Action<bool>? onThemeChanged = null)
+    public DashboardViewModel(
+        PcConnectHostEngine engine,
+        Action<HostThemeStyle, bool>? onThemeChanged = null,
+        Action<string, string, bool>? onNotify = null,
+        Action? onOpenPhoneViewer = null)
     {
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _onThemeChanged = onThemeChanged;
-        _dispatcher = Application.Current?.Dispatcher;
+        _onNotify = onNotify;
+        _onOpenPhoneViewer = onOpenPhoneViewer;
+        _dispatcher = System.Windows.Application.Current?.Dispatcher;
 
         ToggleHostCommand = new RelayCommand(ToggleHost);
         RefreshCommand = new RelayCommand(() => _ = RefreshStatusAsync(), () => !IsRefreshing);
         RotatePinCommand = new RelayCommand(() => _engine.RotatePin());
         ToggleThemeCommand = new RelayCommand(ToggleTheme);
+        CycleThemeStyleCommand = new RelayCommand(CycleThemeStyle);
+        OpenPhoneViewerCommand = new RelayCommand(() => _onOpenPhoneViewer?.Invoke());
+        DismissNotificationCommand = new RelayCommand(() => HasNotificationBanner = false);
         CopyPinCommand = new RelayCommand(() => _ = CopyTextWithFeedbackAsync(PairingPin, isPin: true));
         CopyFingerprintCommand = new RelayCommand(() => _ = CopyTextWithFeedbackAsync(CertFingerprint, isPin: false));
         CopyFirewallCommand = new RelayCommand(() => _ = CopyFirewallRuleAsync());
+        AllowFirewallCommand = new RelayCommand(() => _ = AllowFirewallAsync());
         ToggleTroubleshootCommand = new RelayCommand(() => ShowTroubleshootPanel = !ShowTroubleshootPanel);
         SendFileCommand = new RelayCommand(() => _ = SendFileDialogAsync(), () => HasActiveSession);
         BrowseSharedFolderCommand = new RelayCommand(BrowseSharedFolder);
@@ -76,6 +97,12 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
 
         _engine.StateChanged += OnEngineStateChanged;
         ApplyEngineState(_engine.GetCurrentState());
+
+        // Start listening automatically on launch so opening this single PC file is immediately ready to connect.
+        if (!_engine.IsRunning)
+        {
+            ToggleHost();
+        }
     }
 
     public ObservableCollection<PairedDeviceItem> PairedDevices { get; } = new();
@@ -187,7 +214,45 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
         }
     }
 
-    public string ThemeToggleLabel => IsDarkTheme ? "Light mode" : "Dark mode";
+    public string ThemeToggleLabel => IsDarkTheme ? "Light" : "Dark";
+
+    public HostThemeStyle ThemeStyle
+    {
+        get => _themeStyle;
+        private set
+        {
+            if (SetProperty(ref _themeStyle, value))
+            {
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ThemeStyleLabel)));
+            }
+        }
+    }
+
+    public string ThemeStyleLabel => $"Theme: {App.GetThemeDisplayName(ThemeStyle)}";
+
+    public bool NotificationsEnabled
+    {
+        get => _notificationsEnabled;
+        set => SetProperty(ref _notificationsEnabled, value);
+    }
+
+    public bool HasNotificationBanner
+    {
+        get => _hasNotificationBanner;
+        private set => SetProperty(ref _hasNotificationBanner, value);
+    }
+
+    public string NotificationTitle
+    {
+        get => _notificationTitle;
+        private set => SetProperty(ref _notificationTitle, value);
+    }
+
+    public string NotificationBody
+    {
+        get => _notificationBody;
+        private set => SetProperty(ref _notificationBody, value);
+    }
 
     public string CopyPinLabel
     {
@@ -205,6 +270,12 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     {
         get => _copyFirewallLabel;
         private set => SetProperty(ref _copyFirewallLabel, value);
+    }
+
+    public string BluetoothStatus
+    {
+        get => _bluetoothStatus;
+        private set => SetProperty(ref _bluetoothStatus, value);
     }
 
     public bool ShowTroubleshootPanel
@@ -329,9 +400,13 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     public RelayCommand RefreshCommand { get; }
     public RelayCommand RotatePinCommand { get; }
     public RelayCommand ToggleThemeCommand { get; }
+    public RelayCommand CycleThemeStyleCommand { get; }
+    public RelayCommand OpenPhoneViewerCommand { get; }
+    public RelayCommand DismissNotificationCommand { get; }
     public RelayCommand CopyPinCommand { get; }
     public RelayCommand CopyFingerprintCommand { get; }
     public RelayCommand CopyFirewallCommand { get; }
+    public RelayCommand AllowFirewallCommand { get; }
     public RelayCommand ToggleTroubleshootCommand { get; }
     public RelayCommand SendFileCommand { get; }
     public RelayCommand BrowseSharedFolderCommand { get; }
@@ -355,29 +430,51 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
             {
                 _engine.StartHost();
                 RefreshMessage = $"Host online on ports {_engine.ControlPort}/{_engine.MediaPort} (LAN UDP {_engine.DiscoveryPort}).";
+                PublishNotification("PC Connect Host Online", RefreshMessage, isError: false);
             }
         }
         catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
         {
             RefreshMessage = "Port 48250-48252 is already in use. Close any other PC Connect Host window and retry.";
             ShowTroubleshootPanel = true;
+            PublishNotification("Port Conflict Detected", RefreshMessage, isError: true);
         }
         catch (Exception ex)
         {
             RefreshMessage = $"Could not start host: {ex.Message}";
             ShowTroubleshootPanel = true;
+            PublishNotification("Host Start Failed", RefreshMessage, isError: true);
         }
     }
 
     private void ToggleTheme()
     {
         IsDarkTheme = !IsDarkTheme;
-        _onThemeChanged?.Invoke(IsDarkTheme);
+        _onThemeChanged?.Invoke(ThemeStyle, IsDarkTheme);
+    }
+
+    private void CycleThemeStyle()
+    {
+        var values = Enum.GetValues<HostThemeStyle>();
+        var next = values[(Array.IndexOf(values, ThemeStyle) + 1) % values.Length];
+        ThemeStyle = next;
+        _onThemeChanged?.Invoke(ThemeStyle, IsDarkTheme);
+    }
+
+    private void PublishNotification(string title, string body, bool isError)
+    {
+        NotificationTitle = title;
+        NotificationBody = body;
+        HasNotificationBanner = true;
+        if (NotificationsEnabled)
+        {
+            _onNotify?.Invoke(title, body, isError);
+        }
     }
 
     private async Task SendFileDialogAsync()
     {
-        var dialog = new OpenFileDialog
+        var dialog = new Microsoft.Win32.OpenFileDialog
         {
             Title = "Choose a file to save on your phone",
             CheckFileExists = true,
@@ -387,11 +484,12 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
 
         var (_, message) = await _engine.SendFileToPhoneAsync(dialog.FileName);
         RefreshMessage = message;
+        PublishNotification("File Transfer", message, isError: false);
     }
 
     private void BrowseSharedFolder()
     {
-        var dialog = new OpenFolderDialog
+        var dialog = new Microsoft.Win32.OpenFolderDialog
         {
             Title = "Choose shared folder accessible to your paired phone",
             InitialDirectory = _engine.SharedFolderPath,
@@ -409,7 +507,7 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
         if (string.IsNullOrWhiteSpace(value)) return;
         try
         {
-            Clipboard.SetText(value);
+            System.Windows.Clipboard.SetText(value);
             if (isPin) CopyPinLabel = "Copied ✓"; else CopyFingerprintLabel = "Copied ✓";
             await Task.Delay(1800);
         }
@@ -426,11 +524,11 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     private async Task CopyFirewallRuleAsync()
     {
         const string cmd =
-            "New-NetFirewallRule -DisplayName 'PC Connect TCP' -Direction Inbound -Protocol TCP -LocalPort 48251,48252 -Action Allow; " +
-            "New-NetFirewallRule -DisplayName 'PC Connect Discovery UDP' -Direction Inbound -Protocol UDP -LocalPort 48250 -Action Allow";
+            "New-NetFirewallRule -DisplayName 'PC Connect TCP' -Direction Inbound -Protocol TCP -LocalPort 48251,48252,48255 -Action Allow; " +
+            "New-NetFirewallRule -DisplayName 'PC Connect Discovery UDP' -Direction Inbound -Protocol UDP -LocalPort 48250,48254 -Action Allow";
         try
         {
-            Clipboard.SetText(cmd);
+            System.Windows.Clipboard.SetText(cmd);
             CopyFirewallLabel = "Copied ✓";
             RefreshMessage = "Copied PowerShell firewall command. Run in Admin PowerShell if phone cannot discover PC.";
             await Task.Delay(2000);
@@ -442,6 +540,41 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
         finally
         {
             CopyFirewallLabel = "Copy firewall command";
+        }
+    }
+
+    private async Task AllowFirewallAsync()
+    {
+        const string script =
+            "New-NetFirewallRule -DisplayName 'PC Connect TCP' -Direction Inbound -Protocol TCP -LocalPort 48251,48252,48255 -Action Allow -ErrorAction SilentlyContinue; " +
+            "New-NetFirewallRule -DisplayName 'PC Connect Discovery UDP' -Direction Inbound -Protocol UDP -LocalPort 48250,48254 -Action Allow -ErrorAction SilentlyContinue";
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe")
+            {
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -Command \"{script}\"",
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden,
+            };
+            using var proc = System.Diagnostics.Process.Start(psi);
+            if (proc is not null)
+            {
+                await proc.WaitForExitAsync();
+                if (proc.ExitCode == 0)
+                {
+                    RefreshMessage = "Windows Firewall rules added for PC Connect (TCP 48251,48252,48255 / UDP 48250,48254).";
+                    PublishNotification("Firewall Ready", RefreshMessage, isError: false);
+                }
+                else
+                {
+                    RefreshMessage = $"Firewall update exited with code {proc.ExitCode}.";
+                }
+            }
+        }
+        catch
+        {
+            RefreshMessage = "Administrator permission was cancelled or unavailable. You can copy and run the PowerShell command manually.";
         }
     }
 
@@ -499,6 +632,7 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
         LocalAddresses = state.LocalIpAddresses.Count > 0
             ? string.Join(", ", state.LocalIpAddresses)
             : "127.0.0.1 (no LAN adapter)";
+        BluetoothStatus = state.BluetoothStatus;
         LastChecked = DateTimeOffset.Now.ToLocalTime().ToString("g");
 
         HasActiveSession = state.ActiveSession is not null;
@@ -528,7 +662,33 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
                 RemoteEndpoint = r.RemoteEndpoint,
                 Summary = $"{r.Kind} request from {r.DeviceName} ({r.RemoteEndpoint})",
             });
+            if (_notifiedRequestIds.Add(r.RequestId))
+            {
+                PublishNotification($"{r.Kind} Request", $"{r.DeviceName} ({r.RemoteEndpoint}) is waiting for Accept.", isError: false);
+            }
         }
+
+        if (state.ActiveSession is not null && state.ActiveSession.DeviceName != _lastActiveDeviceName)
+        {
+            _lastActiveDeviceName = state.ActiveSession.DeviceName;
+            PublishNotification("Phone Connected", $"{state.ActiveSession.DeviceName} ({state.ActiveSession.RemoteEndpoint}) is now active.", isError: false);
+        }
+        else if (state.ActiveSession is null && _lastActiveDeviceName is not null)
+        {
+            var endedName = _lastActiveDeviceName;
+            _lastActiveDeviceName = null;
+            PublishNotification("Session Ended", $"{endedName} disconnected.", isError: false);
+        }
+
+        if (_lastPairedCount >= 0 && state.PairedDevices.Count > _lastPairedCount)
+        {
+            var newest = state.PairedDevices.LastOrDefault();
+            if (newest is not null)
+            {
+                PublishNotification("New Device Verified", $"{newest.DeviceName} saved for 1-tap reconnect.", isError: false);
+            }
+        }
+        _lastPairedCount = state.PairedDevices.Count;
 
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(PairedDeviceCount)));
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(PendingRequestCount)));

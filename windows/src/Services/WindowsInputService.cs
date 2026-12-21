@@ -136,14 +136,38 @@ public sealed class WindowsInputService : IInputControlService
         }
 
         var vk = (ushort)envelope.KeyCode.Value;
-        var inputs = new List<Input>(10);
+        var hasModifiers = envelope.Ctrl == true || envelope.Alt == true || envelope.Shift == true || envelope.Meta == true;
+        var action = (envelope.Action ?? "press").ToLowerInvariant();
 
+        if (hasModifiers && action == "press")
+        {
+            var modsDown = new List<Input>(4);
+            if (envelope.Ctrl == true) modsDown.Add(CreateKeyInput(VkControl, keyUp: false));
+            if (envelope.Alt == true) modsDown.Add(CreateKeyInput(VkMenu, keyUp: false));
+            if (envelope.Shift == true) modsDown.Add(CreateKeyInput(VkShift, keyUp: false));
+            if (envelope.Meta == true) modsDown.Add(CreateKeyInput(VkLWin, keyUp: false));
+            SendInput((uint)modsDown.Count, modsDown.ToArray(), Marshal.SizeOf<Input>());
+            Thread.Sleep(15);
+
+            var keyDown = new[] { CreateKeyInput(vk, keyUp: false) };
+            SendInput(1, keyDown, Marshal.SizeOf<Input>());
+            Thread.Sleep(15);
+
+            var release = new List<Input>(5) { CreateKeyInput(vk, keyUp: true) };
+            if (envelope.Meta == true) release.Add(CreateKeyInput(VkLWin, keyUp: true));
+            if (envelope.Shift == true) release.Add(CreateKeyInput(VkShift, keyUp: true));
+            if (envelope.Alt == true) release.Add(CreateKeyInput(VkMenu, keyUp: true));
+            if (envelope.Ctrl == true) release.Add(CreateKeyInput(VkControl, keyUp: true));
+            SendInput((uint)release.Count, release.ToArray(), Marshal.SizeOf<Input>());
+            return;
+        }
+
+        var inputs = new List<Input>(10);
         if (envelope.Ctrl == true) inputs.Add(CreateKeyInput(VkControl, keyUp: false));
         if (envelope.Alt == true) inputs.Add(CreateKeyInput(VkMenu, keyUp: false));
         if (envelope.Shift == true) inputs.Add(CreateKeyInput(VkShift, keyUp: false));
         if (envelope.Meta == true) inputs.Add(CreateKeyInput(VkLWin, keyUp: false));
 
-        var action = (envelope.Action ?? "press").ToLowerInvariant();
         if (action == "down")
         {
             inputs.Add(CreateKeyInput(vk, keyUp: false));
@@ -255,7 +279,7 @@ public sealed class WindowsInputService : IInputControlService
                 ki = new KeybdInput
                 {
                     wVk = vk,
-                    wScan = 0,
+                    wScan = (ushort)MapVirtualKey(vk, 0),
                     dwFlags = flags,
                 },
             },
@@ -265,8 +289,10 @@ public sealed class WindowsInputService : IInputControlService
     private static bool IsExtendedKey(ushort vk) => vk is
         0x21 or 0x22 or 0x23 or 0x24 or // PageUp, PageDown, End, Home
         0x25 or 0x26 or 0x27 or 0x28 or // Arrows
-        0x2D or 0x2E or                 // Insert, Delete
-        0x5B or 0x5C;                   // LWin, RWin
+        0x2C or 0x2D or 0x2E or         // PrintScreen, Insert, Delete
+        0x5B or 0x5C or                 // LWin, RWin
+        0xAD or 0xAE or 0xAF or         // Volume Mute, Down, Up
+        0xB0 or 0xB1 or 0xB2 or 0xB3;   // Media Next, Prev, Stop, Play/Pause
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Input
@@ -314,6 +340,9 @@ public sealed class WindowsInputService : IInputControlService
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint nInputs, Input[] pInputs, int cbSize);
+
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKey(uint uCode, uint uMapType);
 
     [DllImport("user32.dll")]
     private static extern bool SetCursorPos(int x, int y);
