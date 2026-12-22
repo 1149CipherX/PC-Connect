@@ -54,6 +54,7 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
     private readonly WindowsClipboardService _clipboardService;
     private readonly object _stateLock = new();
     private readonly ConcurrentDictionary<string, PendingApprovalEntry> _pendingApprovals = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, IncomingFileUpload> _incomingUploads = new(StringComparer.Ordinal);
 
     private LanDiscoveryService? _discovery;
     private BluetoothRfcommHostService? _bluetooth;
@@ -95,6 +96,9 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
     }
 
     public event EventHandler<HostStateChangedEventArgs>? StateChanged;
+    public event Action<string, string>? FileSavedOnPc;
+
+    public string ReceivedFolderPath => Path.Combine(_sharedFolderPath, "Received from Phone");
 
     public bool IsRunning { get; private set; }
     public int ControlPort { get; }
@@ -508,6 +512,187 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
         }
     }
 
+    private async Task HandleFilePushOfferAsync(ActiveSessionRuntime session, ControlEnvelope msg)
+    {
+        if (!AllowFileTransfer)
+        {
+            await SendControlEnvelopeAsync(
+                session,
+                new ControlEnvelope("FILE_ERROR", FileId: msg.FileId, Reason: "File transfer is disabled on the Windows host."),
+                session.Cts.Token).ConfigureAwait(false);
+            return;
+        }
+
+        var fileId = (msg.FileId ?? string.Empty).Trim();
+        var rawName = (msg.FileName ?? string.Empty).Trim();
+        var fileSize = msg.FileSize ?? 0L;
+        if (string.IsNullOrWhiteSpace(fileId) || string.IsNullOrWhiteSpace(rawName) ||
+            fileSize <= 0 || fileSize > ProtocolConstants.MaxTransferFileBytes)
+        {
+            await SendControlEnvelopeAsync(
+                session,
+                new ControlEnvelope("FILE_ERROR", FileId: msg.FileId, Reason: "Invalid file offer or size exceeds 150 MB."),
+                session.Cts.Token).ConfigureAwait(false);
+            return;
+        }
+
+        var safeName = SanitizeFileName(rawName);
+        var tempPath = Path.Combine(Path.GetTempPath(), $"pcconnect_rx_{Guid.NewGuid():N}.part");
+        try
+        {
+            var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, useAsync: true);
+            var upload = new IncomingFileUpload(
+                fileId,
+                safeName,
+                fileSize,
+                tempPath,
+                fs,
+                IncrementalHash.CreateHash(HashAlgorithmName.SHA256));
+            _incomingUploads[fileId] = upload;
+            await SendControlEnvelopeAsync(
+                session,
+                new ControlEnvelope("FILE_PUSH_ACK", Accepted: true, FileId: fileId, FileName: safeName),
+                session.Cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            await SendControlEnvelopeAsync(
+                session,
+                new ControlEnvelope("FILE_ERROR", FileId: fileId, Reason: $"Could not open destination file on PC: {ex.Message}"),
+                session.Cts.Token).ConfigureAwait(false);
+        }
+    }
+
+    private async Task ReadMediaFramesFromPhoneAsync(Stream mediaStream, ActiveSessionRuntime session, CancellationToken token)
+    {
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                var frame = await FrameCodec.ReadTaggedFrameAsync(mediaStream, token).ConfigureAwait(false);
+                if (frame is null) break;
+                await HandleIncomingMediaFrameAsync(session, frame.Value.FrameType, frame.Value.Payload).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            // Media reader stopped on disconnect.
+        }
+    }
+
+    private async Task HandleIncomingMediaFrameAsync(ActiveSessionRuntime session, byte frameType, byte[] payload)
+    {
+        if (frameType == ProtocolConstants.MediaFrameFileChunk)
+        {
+            if (!FrameCodec.TryParseFileChunk(payload, out var fileId, out _, out var data)) return;
+            if (!_incomingUploads.TryGetValue(fileId, out var upload)) return;
+            await upload.WriteLock.WaitAsync(session.Cts.Token).ConfigureAwait(false);
+            try
+            {
+                await upload.Stream.WriteAsync(data, session.Cts.Token).ConfigureAwait(false);
+                upload.Sha.AppendData(data.Span);
+                upload.ReceivedBytes += data.Length;
+            }
+            finally
+            {
+                upload.WriteLock.Release();
+            }
+        }
+        else if (frameType == ProtocolConstants.MediaFrameFileComplete)
+        {
+            if (!FrameCodec.TryParseFileComplete(payload, out var fileId, out var expectedSha)) return;
+            if (!_incomingUploads.TryRemove(fileId, out var upload)) return;
+
+            await upload.WriteLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            string actualSha;
+            try
+            {
+                await upload.Stream.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                upload.Stream.Dispose();
+                actualSha = Convert.ToHexString(upload.Sha.GetHashAndReset());
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(upload.TempPath)) File.Delete(upload.TempPath); } catch { }
+                upload.Dispose();
+                await SendControlEnvelopeAsync(
+                    session,
+                    new ControlEnvelope("FILE_ERROR", FileId: fileId, Reason: $"Save failed for {upload.FileName}: {ex.Message}"),
+                    CancellationToken.None).ConfigureAwait(false);
+                return;
+            }
+            finally
+            {
+                upload.WriteLock.Release();
+            }
+
+            try
+            {
+                if (!string.Equals(actualSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (File.Exists(upload.TempPath)) File.Delete(upload.TempPath);
+                    upload.Dispose();
+                    await SendControlEnvelopeAsync(
+                        session,
+                        new ControlEnvelope("FILE_ERROR", FileId: fileId, Reason: $"SHA-256 mismatch while saving {upload.FileName} on PC."),
+                        CancellationToken.None).ConfigureAwait(false);
+                    return;
+                }
+
+                Directory.CreateDirectory(ReceivedFolderPath);
+                var finalPath = ResolveUniqueDestination(ReceivedFolderPath, upload.FileName);
+                File.Move(upload.TempPath, finalPath);
+                var savedName = Path.GetFileName(finalPath);
+                upload.Dispose();
+
+                await SendControlEnvelopeAsync(
+                    session,
+                    new ControlEnvelope(
+                        "FILE_PUSH_COMPLETE_ACK",
+                        Accepted: true,
+                        FileId: fileId,
+                        FileName: savedName,
+                        FolderName: "Received from Phone"),
+                    CancellationToken.None).ConfigureAwait(false);
+
+                FileSavedOnPc?.Invoke(savedName, finalPath);
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(upload.TempPath)) File.Delete(upload.TempPath); } catch { }
+                upload.Dispose();
+                await SendControlEnvelopeAsync(
+                    session,
+                    new ControlEnvelope("FILE_ERROR", FileId: fileId, Reason: $"Could not move saved file: {ex.Message}"),
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static string SanitizeFileName(string name)
+    {
+        var baseName = Path.GetFileName(name.Trim());
+        var invalid = Path.GetInvalidFileNameChars();
+        var cleaned = new string(baseName.Select(c => Array.IndexOf(invalid, c) >= 0 ? '_' : c).ToArray()).Trim();
+        return string.IsNullOrWhiteSpace(cleaned) ? $"phone_file_{DateTime.Now:yyyyMMdd_HHmmss}" : cleaned;
+    }
+
+    private static string ResolveUniqueDestination(string dir, string fileName)
+    {
+        var candidate = Path.Combine(dir, fileName);
+        if (!File.Exists(candidate)) return candidate;
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        var ext = Path.GetExtension(fileName);
+        var index = 1;
+        while (File.Exists(candidate))
+        {
+            candidate = Path.Combine(dir, $"{stem} ({index}){ext}");
+            index++;
+        }
+        return candidate;
+    }
+
     private List<SharedFileDescriptor> ListSharedFiles()
     {
         try
@@ -918,6 +1103,12 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
                 {
                     var tagged = await FrameCodec.ReadTaggedFrameAsync(readStream, sessionCts.Token).ConfigureAwait(false);
                     if (tagged is null) break;
+                    if (tagged.Value.FrameType is ProtocolConstants.MediaFrameFileChunk or ProtocolConstants.MediaFrameFileComplete)
+                    {
+                        await HandleIncomingMediaFrameAsync(sessionRuntime, tagged.Value.FrameType, tagged.Value.Payload)
+                            .ConfigureAwait(false);
+                        continue;
+                    }
                     if (tagged.Value.FrameType != ProtocolConstants.RfcommFrameControlJson) continue;
                     msg = System.Text.Json.JsonSerializer.Deserialize<ControlEnvelope>(
                         tagged.Value.Payload,
@@ -966,6 +1157,9 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
                         break;
                     case "FILE_PULL_REQUEST":
                         await HandleFilePullAsync(sessionRuntime, msg.FileName).ConfigureAwait(false);
+                        break;
+                    case "FILE_PUSH_OFFER":
+                        await HandleFilePushOfferAsync(sessionRuntime, msg).ConfigureAwait(false);
                         break;
                     case "DISCONNECT":
                         sessionCts.Cancel();
@@ -1058,6 +1252,7 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
 
                 session.AttachMedia(ssl, mediaWriteLock);
                 var token = session.Cts.Token;
+                _ = Task.Run(() => ReadMediaFramesFromPhoneAsync(ssl, session, token), token);
 
                 while (!token.IsCancellationRequested)
                 {
@@ -1146,6 +1341,14 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
 
         _audioCapture.Stop();
         _clipboardService.Stop();
+        foreach (var kv in _incomingUploads)
+        {
+            if (_incomingUploads.TryRemove(kv.Key, out var upload))
+            {
+                try { if (File.Exists(upload.TempPath)) File.Delete(upload.TempPath); } catch { }
+                upload.Dispose();
+            }
+        }
         try
         {
             SendControlEnvelopeAsync(
@@ -1287,6 +1490,41 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
         {
             MediaStream = mediaStream;
             MediaWriteLock = mediaWriteLock;
+        }
+    }
+
+    private sealed class IncomingFileUpload : IDisposable
+    {
+        public IncomingFileUpload(
+            string fileId,
+            string fileName,
+            long totalBytes,
+            string tempPath,
+            FileStream stream,
+            IncrementalHash sha)
+        {
+            FileId = fileId;
+            FileName = fileName;
+            TotalBytes = totalBytes;
+            TempPath = tempPath;
+            Stream = stream;
+            Sha = sha;
+        }
+
+        public string FileId { get; }
+        public string FileName { get; }
+        public long TotalBytes { get; }
+        public string TempPath { get; }
+        public FileStream Stream { get; }
+        public IncrementalHash Sha { get; }
+        public SemaphoreSlim WriteLock { get; } = new(1, 1);
+        public long ReceivedBytes { get; set; }
+
+        public void Dispose()
+        {
+            try { Stream.Dispose(); } catch { }
+            try { Sha.Dispose(); } catch { }
+            try { WriteLock.Dispose(); } catch { }
         }
     }
 }

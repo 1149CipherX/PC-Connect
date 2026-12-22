@@ -81,6 +81,27 @@ object ProtocolCodec {
         out.flush()
     }
 
+    fun buildFileChunkPayload(fileId: String, offset: Long, data: ByteArray, length: Int = data.size): ByteArray {
+        val idBytes = fileId.toByteArray(Charsets.UTF_8)
+        val safeLen = length.coerceIn(0, data.size)
+        val buf = ByteBuffer.allocate(4 + idBytes.size + 8 + safeLen).order(ByteOrder.BIG_ENDIAN)
+        buf.putInt(idBytes.size)
+        buf.put(idBytes)
+        buf.putLong(offset)
+        buf.put(data, 0, safeLen)
+        return buf.array()
+    }
+
+    fun buildFileCompletePayload(fileId: String, sha256Hex: String): ByteArray {
+        val idBytes = fileId.toByteArray(Charsets.UTF_8)
+        val shaBytes = sha256Hex.toByteArray(Charsets.US_ASCII)
+        val buf = ByteBuffer.allocate(4 + idBytes.size + shaBytes.size).order(ByteOrder.BIG_ENDIAN)
+        buf.putInt(idBytes.size)
+        buf.put(idBytes)
+        buf.put(shaBytes)
+        return buf.array()
+    }
+
     fun readJsonFrame(input: InputStream): JSONObject? {
         val dis = DataInputStream(input)
         val length = try {

@@ -1,10 +1,13 @@
 package com.pcconnect.android.ui
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -88,6 +91,16 @@ fun PhoneOnWindowsCard(
             ContextCompat.startForegroundService(context, svcIntent)
         }
     }
+    val shareFilesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            com.pcconnect.android.phonehost.PhoneHostEngine.addSharedFilesFromPicker(context, uris)
+        }
+    }
+    val audioPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { _ -> }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -397,6 +410,73 @@ fun PhoneOnWindowsCard(
                         checked = phoneHost.autoApproveVerifiedViewers,
                         onCheckedChange = onToggleAutoApprove,
                     )
+                }
+            }
+
+            // Share Phone Files to Windows PC + Optional Android 10+ Audio Capture Permission
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.surfaceAlt,
+                border = BorderStroke(1.dp, palette.border.copy(alpha = 0.55f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { shareFilesLauncher.launch(arrayOf("*/*")) },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = if (phoneHost.sharedFilesCount > 0) {
+                                    "Share Files (${phoneHost.sharedFilesCount})"
+                                } else {
+                                    "Share Files to PC"
+                                },
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                        if (phoneHost.sharedFilesCount > 0) {
+                            OutlinedButton(
+                                onClick = {
+                                    com.pcconnect.android.phonehost.PhoneHostEngine.clearSharedFilesFromPicker()
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text("Clear", maxLines = 1, softWrap = false)
+                            }
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val hasAudioPerm = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.RECORD_AUDIO,
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!hasAudioPerm) {
+                                OutlinedButton(
+                                    onClick = { audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Text("Allow Audio", maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+                    }
+                    phoneHost.lastFileMessage?.let { fileMsg ->
+                        Text(
+                            text = fileMsg,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.primary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
 

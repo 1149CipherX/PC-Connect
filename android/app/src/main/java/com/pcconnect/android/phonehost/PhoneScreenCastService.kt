@@ -1,5 +1,6 @@
 package com.pcconnect.android.phonehost
 
+import android.Manifest
 import android.app.Activity
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,11 +8,16 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -22,6 +28,7 @@ import android.os.IBinder
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.pcconnect.android.MainActivity
 import com.pcconnect.android.R
 import java.io.ByteArrayOutputStream
@@ -38,6 +45,9 @@ class PhoneScreenCastService : Service() {
     private var imageReader: ImageReader? = null
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
+    @Volatile
+    private var audioLoopRunning: Boolean = false
+    private var audioThread: Thread? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -187,6 +197,62 @@ class PhoneScreenCastService : Service() {
             handler,
         )
         PhoneHostEngine.setScreenCastingState(true)
+        startOptionalAudioCapture(projection)
+    }
+
+    @Suppress("MissingPermission")
+    private fun startOptionalAudioCapture(projection: MediaProjection) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+        audioLoopRunning = true
+        audioThread = Thread {
+            var recorder: AudioRecord? = null
+            try {
+                val sampleRate = 44_100
+                val minBuf = AudioRecord.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_STEREO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                ).coerceAtLeast(8192)
+                val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .build()
+                recorder = AudioRecord.Builder()
+                    .setAudioPlaybackCaptureConfig(config)
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setSampleRate(sampleRate)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                            .build(),
+                    )
+                    .setBufferSizeInBytes(minBuf)
+                    .build()
+                if (recorder.state != AudioRecord.STATE_INITIALIZED) return@Thread
+                recorder.startRecording()
+                val buf = ByteArray(4096)
+                while (audioLoopRunning) {
+                    val read = recorder.read(buf, 0, buf.size)
+                    if (read > 0 && PhoneHostEngine.snapshot.value.audioStreamingEnabled) {
+                        PhoneHostEngine.submitAudioChunk(sampleRate, 2, buf.copyOf(read))
+                    } else if (!PhoneHostEngine.snapshot.value.audioStreamingEnabled) {
+                        Thread.sleep(150)
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                runCatching { recorder?.stop() }
+                runCatching { recorder?.release() }
+            }
+        }.apply {
+            isDaemon = true
+            name = "PhoneAudioPlaybackCapture"
+            start()
+        }
     }
 
     private fun stopCaptureAndSelf() {
@@ -196,6 +262,9 @@ class PhoneScreenCastService : Service() {
     }
 
     private fun cleanupProjection() {
+        audioLoopRunning = false
+        try { audioThread?.join(350) } catch (_: Exception) { }
+        audioThread = null
         try { virtualDisplay?.release() } catch (_: Exception) { }
         try { imageReader?.close() } catch (_: Exception) { }
         try { mediaProjection?.stop() } catch (_: Exception) { }

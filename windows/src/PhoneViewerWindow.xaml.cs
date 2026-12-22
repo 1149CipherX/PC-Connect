@@ -1,9 +1,11 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
-using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using PcConnect.WindowsHost.Services;
 
 namespace PcConnect.WindowsHost;
@@ -11,25 +13,88 @@ namespace PcConnect.WindowsHost;
 public partial class PhoneViewerWindow : Window
 {
     private readonly PhoneViewerService _viewer = new();
+    private readonly Func<bool>? _shouldConfirmOnLeave;
+    private readonly DispatcherTimer _clipboardTimer;
+    private readonly DispatcherTimer _rippleTimer;
+
     private System.Windows.Point? _pressPoint;
+    private DateTimeOffset _pressStartedAt;
     private BitmapImage? _latestBitmap;
     private string? _selectedPhoneId;
+    private string? _lastSyncedClipboard;
     private bool _videoPaused;
+    private bool _audioStreaming;
+    private bool _viewOnly;
+    private bool _isFullscreen;
+    private int _rotationDeg;
     private int _maxWidth = 720;
     private int _jpegQuality = 62;
     private int _targetFps = 12;
 
-    public PhoneViewerWindow()
+    public PhoneViewerWindow(Func<bool>? shouldConfirmOnLeave = null)
     {
         InitializeComponent();
+        _shouldConfirmOnLeave = shouldConfirmOnLeave;
+
         _viewer.FrameReceived += OnFrameReceived;
         _viewer.StatusChanged += OnStatusChanged;
         _viewer.ClipboardReceived += OnClipboardReceived;
         _viewer.TelemetryUpdated += OnTelemetryUpdated;
         _viewer.ControlStatusUpdated += OnControlStatusUpdated;
         _viewer.SavedPhonesChanged += () => Dispatcher.BeginInvoke(RefreshSavedPhonesUi);
+        _viewer.PhoneFilesUpdated += files => Dispatcher.BeginInvoke(() =>
+        {
+            PhoneFilesList.ItemsSource = files;
+            FileTransferStatusText.Text = files.Count == 0
+                ? "No shared phone files listed. Tap 'Share Files to PC' on Android."
+                : $"{files.Count} file(s) ready on phone. Pick one and click 'Save Selected Phone File on PC'.";
+        });
+        _viewer.FileTransferProgressChanged += (msg, pct) => Dispatcher.BeginInvoke(() =>
+        {
+            FileTransferProgressBar.Visibility = Visibility.Visible;
+            FileTransferProgressBar.Value = pct;
+            FileTransferStatusText.Text = msg;
+        });
+        _viewer.FileTransferCompleted += (msg, ok) => Dispatcher.BeginInvoke(() =>
+        {
+            FileTransferProgressBar.Visibility = Visibility.Collapsed;
+            FileTransferProgressBar.Value = 0;
+            FileTransferStatusText.Text = msg;
+            StatusText.Text = msg;
+        });
+
+        _clipboardTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
+        _clipboardTimer.Tick += (_, _) => PollWindowsClipboardToPhone();
+        _clipboardTimer.Start();
+
+        _rippleTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(320) };
+        _rippleTimer.Tick += (_, _) =>
+        {
+            _rippleTimer.Stop();
+            TapIndicator.Visibility = Visibility.Collapsed;
+        };
 
         RefreshSavedPhonesUi();
+    }
+
+    private void PollWindowsClipboardToPhone()
+    {
+        if (!_viewer.IsConnected || AutoClipboardCheck.IsChecked != true) return;
+        try
+        {
+            if (System.Windows.Clipboard.ContainsText())
+            {
+                var current = System.Windows.Clipboard.GetText();
+                if (!string.IsNullOrEmpty(current) && current != _lastSyncedClipboard && current.Length <= 16 * 1024)
+                {
+                    _lastSyncedClipboard = current;
+                    _viewer.SendClipboard(current);
+                }
+            }
+        }
+        catch
+        {
+        }
     }
 
     private void RefreshSavedPhonesUi()
@@ -61,10 +126,15 @@ public partial class PhoneViewerWindow : Window
         });
     }
 
-    private void OnTelemetryUpdated(int? latencyMs)
+    private void OnTelemetryUpdated(int? latencyMs, int? batteryPct, bool isCharging)
     {
         Dispatcher.BeginInvoke(() =>
         {
+            if (batteryPct.HasValue && batteryPct.Value >= 0)
+            {
+                BatteryBadgeBorder.Visibility = Visibility.Visible;
+                BatteryBadgeText.Text = isCharging ? $"⚡ {batteryPct.Value}%" : $"🔋 {batteryPct.Value}%";
+            }
             if (_latestBitmap is not null && !_videoPaused)
             {
                 var latText = latencyMs.HasValue ? $" · {latencyMs}ms" : string.Empty;
@@ -84,15 +154,18 @@ public partial class PhoneViewerWindow : Window
             {
                 VerifyBadgeText.Text = _viewer.ActivePhoneVerified ? "Verified ✓" : "Connected";
                 TouchWarningBanner.Visibility = _viewer.AccessibilityReady ? Visibility.Collapsed : Visibility.Visible;
+                _viewer.RequestPhoneFiles();
             }
             else
             {
                 _latestBitmap = null;
                 _videoPaused = false;
                 PauseVideoButton.Content = "Pause Video";
+                BatteryBadgeBorder.Visibility = Visibility.Collapsed;
                 TouchWarningBanner.Visibility = Visibility.Collapsed;
                 PlaceholderText.Visibility = Visibility.Visible;
                 PhoneScreenImage.Source = null;
+                PhoneFilesList.ItemsSource = null;
                 StreamStatsText.Text = "0 fps";
             }
         });
@@ -116,7 +189,9 @@ public partial class PhoneViewerWindow : Window
         {
             try
             {
+                _lastSyncedClipboard = text;
                 System.Windows.Clipboard.SetText(text);
+                StatusText.Text = "Synced clipboard from Android phone.";
             }
             catch
             {
@@ -186,27 +261,45 @@ public partial class PhoneViewerWindow : Window
         }
     }
 
-    private async void ConnectPhone_Click(object sender, RoutedEventArgs e)
-    {
+    private async void ConnectPhone_Click(object sender, RoutedEventArgs e) =>
         await _viewer.ConnectAsync(PhoneIpBox.Text, PhoneViewerService.PhoneTcpPort, PhonePinBox.Text, _selectedPhoneId);
-    }
 
-    private void DisconnectPhone_Click(object sender, RoutedEventArgs e) => _viewer.Disconnect();
+    private void DisconnectPhone_Click(object sender, RoutedEventArgs e)
+    {
+        if (_viewer.IsConnected && (_shouldConfirmOnLeave?.Invoke() ?? true))
+        {
+            var res = System.Windows.MessageBox.Show(
+                "Disconnect your active Phone on Windows session?\n\n• Yes = Leave & disconnect\n• No = Stay connected",
+                "Leave or Stay — Phone on Windows",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question,
+                MessageBoxResult.No);
+            if (res != MessageBoxResult.Yes) return;
+        }
+        _viewer.Disconnect();
+    }
 
     private void PhoneScreenImage_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         PhoneScreenImage.Focus();
+        if (_viewOnly) return;
         _pressPoint = e.GetPosition(PhoneScreenImage);
+        _pressStartedAt = DateTimeOffset.UtcNow;
         PhoneScreenImage.CaptureMouse();
     }
 
     private void PhoneScreenImage_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
         if (PhoneScreenImage.IsMouseCaptured) PhoneScreenImage.ReleaseMouseCapture();
-        if (_pressPoint is null || PhoneScreenImage.ActualWidth <= 1 || PhoneScreenImage.ActualHeight <= 1) return;
+        if (_viewOnly || _pressPoint is null || PhoneScreenImage.ActualWidth <= 1 || PhoneScreenImage.ActualHeight <= 1)
+        {
+            _pressPoint = null;
+            return;
+        }
 
         var start = _pressPoint.Value;
         var end = e.GetPosition(PhoneScreenImage);
+        var heldMs = (DateTimeOffset.UtcNow - _pressStartedAt).TotalMilliseconds;
         _pressPoint = null;
 
         var x1 = Math.Clamp(start.X / PhoneScreenImage.ActualWidth, 0.0, 1.0);
@@ -214,10 +307,19 @@ public partial class PhoneViewerWindow : Window
         var x2 = Math.Clamp(end.X / PhoneScreenImage.ActualWidth, 0.0, 1.0);
         var y2 = Math.Clamp(end.Y / PhoneScreenImage.ActualHeight, 0.0, 1.0);
 
+        ShowTapRipple(end);
+
         var dist = (end - start).Length;
         if (dist < 14.0)
         {
-            _viewer.SendTap(x1, y1);
+            if (heldMs >= 480)
+            {
+                _viewer.SendLongPress(x1, y1, (long)Math.Clamp(heldMs, 550, 1200));
+            }
+            else
+            {
+                _viewer.SendTap(x1, y1);
+            }
         }
         else
         {
@@ -225,12 +327,64 @@ public partial class PhoneViewerWindow : Window
         }
     }
 
-    private void PhoneScreenImage_MouseWheel(object sender, MouseWheelEventArgs e) =>
+    private void PhoneScreenImage_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_viewOnly || !_viewer.IsConnected) return;
+        _viewer.SendGlobalAction("back");
+        e.Handled = true;
+    }
+
+    private void PhoneScreenImage_MouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_viewOnly || !_viewer.IsConnected) return;
+        if (e.ChangedButton == MouseButton.Middle)
+        {
+            _viewer.SendGlobalAction("home");
+            e.Handled = true;
+        }
+    }
+
+    private void ShowTapRipple(System.Windows.Point pt)
+    {
+        if (PhoneScreenImage.ActualWidth <= 1 || PhoneScreenImage.ActualHeight <= 1) return;
+        Canvas.SetLeft(TapIndicator, pt.X - TapIndicator.Width / 2);
+        Canvas.SetTop(TapIndicator, pt.Y - TapIndicator.Height / 2);
+        TapIndicator.Visibility = Visibility.Visible;
+        _rippleTimer.Stop();
+        _rippleTimer.Start();
+    }
+
+    private void PhoneScreenImage_MouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (_viewOnly) return;
         _viewer.SendScroll(e.Delta);
+    }
+
+    private void PhoneDropSurface_DragOver(object sender, System.Windows.DragEventArgs e)
+    {
+        e.Effects = e.Data.GetDataPresent(System.Windows.DataFormats.FileDrop)
+            ? System.Windows.DragDropEffects.Copy
+            : System.Windows.DragDropEffects.None;
+        e.Handled = true;
+    }
+
+    private async void PhoneDropSurface_Drop(object sender, System.Windows.DragEventArgs e)
+    {
+        if (!e.Data.GetDataPresent(System.Windows.DataFormats.FileDrop)) return;
+        if (e.Data.GetData(System.Windows.DataFormats.FileDrop) is not string[] files || files.Length == 0) return;
+        foreach (var file in files)
+        {
+            if (File.Exists(file))
+            {
+                var (_, msg) = await _viewer.SendFileToPhoneAsync(file);
+                StatusText.Text = msg;
+            }
+        }
+    }
 
     private void Window_PreviewTextInput(object sender, TextCompositionEventArgs e)
     {
-        if (!_viewer.IsConnected) return;
+        if (_viewOnly || !_viewer.IsConnected) return;
         if (PhoneIpBox.IsKeyboardFocused || PhonePinBox.IsKeyboardFocused || PhoneInputBox.IsKeyboardFocused) return;
         if (!string.IsNullOrEmpty(e.Text) && !char.IsControl(e.Text[0]))
         {
@@ -241,13 +395,33 @@ public partial class PhoneViewerWindow : Window
 
     private void Window_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
-        if (!_viewer.IsConnected) return;
+        if (e.Key == Key.F11)
+        {
+            ToggleFullscreen_Click(sender, e);
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == Key.F12)
+        {
+            SaveSnapshot_Click(sender, e);
+            e.Handled = true;
+            return;
+        }
+        if (_viewOnly || !_viewer.IsConnected) return;
         if (PhoneIpBox.IsKeyboardFocused || PhonePinBox.IsKeyboardFocused || PhoneInputBox.IsKeyboardFocused) return;
 
         switch (e.Key)
         {
             case Key.Back:
                 _viewer.SendKey("backspace");
+                e.Handled = true;
+                break;
+            case Key.Delete:
+                _viewer.SendKey("delete");
+                e.Handled = true;
+                break;
+            case Key.Tab:
+                _viewer.SendKey("tab");
                 e.Handled = true;
                 break;
             case Key.Enter:
@@ -260,6 +434,10 @@ public partial class PhoneViewerWindow : Window
                 break;
             case Key.Home:
                 _viewer.SendGlobalAction("home");
+                e.Handled = true;
+                break;
+            case Key.PageUp:
+                _viewer.SendGlobalAction("notifications");
                 e.Handled = true;
                 break;
             case Key.Up:
@@ -280,6 +458,15 @@ public partial class PhoneViewerWindow : Window
                 break;
             case Key.A when Keyboard.Modifiers.HasFlag(ModifierKeys.Control):
                 _viewer.SendKey("select_all");
+                e.Handled = true;
+                break;
+            case Key.C when Keyboard.Modifiers.HasFlag(ModifierKeys.Control):
+                _viewer.SendKey("copy");
+                _viewer.RequestPhoneClipboard();
+                e.Handled = true;
+                break;
+            case Key.X when Keyboard.Modifiers.HasFlag(ModifierKeys.Control):
+                _viewer.SendKey("cut");
                 e.Handled = true;
                 break;
             case Key.V when Keyboard.Modifiers.HasFlag(ModifierKeys.Control):
@@ -310,10 +497,13 @@ public partial class PhoneViewerWindow : Window
     private void KeyEnter_Click(object sender, RoutedEventArgs e) => _viewer.SendKey("enter");
     private void KeySelectAll_Click(object sender, RoutedEventArgs e) => _viewer.SendKey("select_all");
     private void KeyPaste_Click(object sender, RoutedEventArgs e) => _viewer.SendKey("paste");
+    private void KeyCopy_Click(object sender, RoutedEventArgs e) { _viewer.SendKey("copy"); _viewer.RequestPhoneClipboard(); }
+    private void KeyCut_Click(object sender, RoutedEventArgs e) => _viewer.SendKey("cut");
+    private void KeyClear_Click(object sender, RoutedEventArgs e) => _viewer.SendKey("clear");
 
     private void SendText_Click(object sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrEmpty(PhoneInputBox.Text)) return;
+        if (_viewOnly || string.IsNullOrEmpty(PhoneInputBox.Text)) return;
         _viewer.SendText(PhoneInputBox.Text);
         PhoneInputBox.Text = string.Empty;
     }
@@ -324,7 +514,10 @@ public partial class PhoneViewerWindow : Window
         {
             if (System.Windows.Clipboard.ContainsText())
             {
-                _viewer.SendClipboard(System.Windows.Clipboard.GetText());
+                var txt = System.Windows.Clipboard.GetText();
+                _lastSyncedClipboard = txt;
+                _viewer.SendClipboard(txt);
+                StatusText.Text = "Sent Windows clipboard to phone.";
             }
         }
         catch
@@ -332,11 +525,99 @@ public partial class PhoneViewerWindow : Window
         }
     }
 
+    private void PullClipboard_Click(object sender, RoutedEventArgs e)
+    {
+        _viewer.RequestPhoneClipboard();
+        StatusText.Text = "Requested Android clipboard…";
+    }
+
+    private async void SendFileToPhone_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "Choose a PC file to send & save on your Android phone",
+            CheckFileExists = true,
+            Multiselect = false,
+        };
+        if (dialog.ShowDialog() != true) return;
+        var (_, msg) = await _viewer.SendFileToPhoneAsync(dialog.FileName);
+        StatusText.Text = msg;
+    }
+
+    private void RefreshPhoneFiles_Click(object sender, RoutedEventArgs e) => _viewer.RequestPhoneFiles();
+
+    private void SaveSelectedPhoneFile_Click(object sender, RoutedEventArgs e)
+    {
+        if (PhoneFilesList.SelectedItem is PhoneFileEntry entry)
+        {
+            _viewer.PullPhoneFile(entry.Name);
+        }
+        else
+        {
+            FileTransferStatusText.Text = "Select a file from the phone list first (tap 'Refresh Phone Files' if empty).";
+        }
+    }
+
+    private void OpenSavedPhoneFolder_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Directory.CreateDirectory(_viewer.PcSaveFolder);
+            Process.Start(new ProcessStartInfo("explorer.exe", _viewer.PcSaveFolder) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            FileTransferStatusText.Text = $"Could not open folder: {ex.Message}";
+        }
+    }
+
+    private void ToggleViewOnly_Click(object sender, RoutedEventArgs e)
+    {
+        _viewOnly = !_viewOnly;
+        ViewOnlyButton.Content = _viewOnly ? "View-Only ✓" : "Input On";
+        PhoneScreenImage.Cursor = _viewOnly ? System.Windows.Input.Cursors.Arrow : System.Windows.Input.Cursors.Hand;
+    }
+
+    private void RotateScreen_Click(object sender, RoutedEventArgs e)
+    {
+        _rotationDeg = (_rotationDeg + 90) % 360;
+        ScreenRotateTransform.Angle = _rotationDeg;
+        RotateButton.Content = $"Rotate {_rotationDeg}°";
+    }
+
+    private void ToggleAudio_Click(object sender, RoutedEventArgs e)
+    {
+        _audioStreaming = !_audioStreaming;
+        AudioButton.Content = _audioStreaming ? "Audio On" : "Audio Off";
+        _viewer.SendStreamPrefs(_maxWidth, _jpegQuality, _targetFps, !_videoPaused, _audioStreaming);
+    }
+
+    private void ToggleFullscreen_Click(object sender, RoutedEventArgs e)
+    {
+        _isFullscreen = !_isFullscreen;
+        if (_isFullscreen)
+        {
+            RightPanelScroll.Visibility = Visibility.Collapsed;
+            RightPanelColumn.Width = new GridLength(0);
+            LeftCanvasCard.Margin = new Thickness(0);
+            WindowState = WindowState.Maximized;
+            FullscreenButton.Content = "Exit Full";
+        }
+        else
+        {
+            RightPanelScroll.Visibility = Visibility.Visible;
+            RightPanelColumn.Width = new GridLength(0.85, GridUnitType.Star);
+            LeftCanvasCard.Margin = new Thickness(0, 0, 12, 0);
+            WindowState = WindowState.Normal;
+            FullscreenButton.Content = "Full (F11)";
+        }
+    }
+
     private void TogglePauseVideo_Click(object sender, RoutedEventArgs e)
     {
         _videoPaused = !_videoPaused;
         PauseVideoButton.Content = _videoPaused ? "Resume Video" : "Pause Video";
-        _viewer.SendStreamPrefs(_maxWidth, _jpegQuality, _targetFps, !_videoPaused);
+        _viewer.SendStreamPrefs(_maxWidth, _jpegQuality, _targetFps, !_videoPaused, _audioStreaming);
         if (_videoPaused)
         {
             StreamStatsText.Text = "Video paused (Control-Only)";
@@ -346,19 +627,19 @@ public partial class PhoneViewerWindow : Window
     private void QualityBattery_Click(object sender, RoutedEventArgs e)
     {
         _maxWidth = 480; _jpegQuality = 45; _targetFps = 6;
-        _viewer.SendStreamPrefs(_maxWidth, _jpegQuality, _targetFps, !_videoPaused);
+        _viewer.SendStreamPrefs(_maxWidth, _jpegQuality, _targetFps, !_videoPaused, _audioStreaming);
     }
 
     private void QualityBalanced_Click(object sender, RoutedEventArgs e)
     {
         _maxWidth = 720; _jpegQuality = 62; _targetFps = 12;
-        _viewer.SendStreamPrefs(_maxWidth, _jpegQuality, _targetFps, !_videoPaused);
+        _viewer.SendStreamPrefs(_maxWidth, _jpegQuality, _targetFps, !_videoPaused, _audioStreaming);
     }
 
     private void QualitySharp_Click(object sender, RoutedEventArgs e)
     {
         _maxWidth = 900; _jpegQuality = 78; _targetFps = 18;
-        _viewer.SendStreamPrefs(_maxWidth, _jpegQuality, _targetFps, !_videoPaused);
+        _viewer.SendStreamPrefs(_maxWidth, _jpegQuality, _targetFps, !_videoPaused, _audioStreaming);
     }
 
     private void ToggleTopmost_Click(object sender, RoutedEventArgs e)
@@ -388,8 +669,29 @@ public partial class PhoneViewerWindow : Window
         }
     }
 
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        if (_viewer.IsConnected && (_shouldConfirmOnLeave?.Invoke() ?? true))
+        {
+            var res = System.Windows.MessageBox.Show(
+                "An active Phone on Windows session is connected.\n\n• Yes = Leave & close viewer\n• No = Stay connected",
+                "Leave or Stay — Phone on Windows",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question,
+                MessageBoxResult.No);
+            if (res != MessageBoxResult.Yes)
+            {
+                e.Cancel = true;
+                return;
+            }
+        }
+        base.OnClosing(e);
+    }
+
     protected override void OnClosed(EventArgs e)
     {
+        _clipboardTimer.Stop();
+        _rippleTimer.Stop();
         _viewer.Dispose();
         base.OnClosed(e);
     }

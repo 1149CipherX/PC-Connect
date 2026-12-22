@@ -13,10 +13,12 @@ import com.pcconnect.android.model.TransportKind
 import com.pcconnect.android.model.WindowsKeyCatalog
 import com.pcconnect.android.network.BluetoothBondedPc
 import com.pcconnect.android.network.BluetoothQueryResult
+import com.pcconnect.android.network.ProtocolCodec
 import com.pcconnect.android.notifications.AppNotificationEntry
 import com.pcconnect.android.notifications.NotificationCategory
 import com.pcconnect.android.notifications.NotificationDispatcher
 import com.pcconnect.android.ui.ThemeCatalog
+import com.pcconnect.android.update.RemoteUpdater
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -38,6 +40,8 @@ private class FakeHostRepository(
     var experimentalLandscape: Boolean = true
     var experimentalDirectTouchZoom: Boolean = true
     var keepScreenAwake: Boolean = true
+    var confirmOnLeave: Boolean = true
+    var updateRepo: String = ThemePreferenceRepository.DEFAULT_UPDATE_REPO
     var deviceId: String = "test-device-id"
 
     override fun loadHosts(): List<PcHost> = hosts
@@ -100,6 +104,16 @@ private class FakeHostRepository(
     override fun loadKeepScreenAwake(): Boolean = keepScreenAwake
     override fun saveKeepScreenAwake(enabled: Boolean) {
         this.keepScreenAwake = enabled
+    }
+
+    override fun loadConfirmOnLeave(): Boolean = confirmOnLeave
+    override fun saveConfirmOnLeave(enabled: Boolean) {
+        this.confirmOnLeave = enabled
+    }
+
+    override fun loadUpdateRepo(): String = updateRepo
+    override fun saveUpdateRepo(repo: String) {
+        this.updateRepo = repo.trim().ifBlank { ThemePreferenceRepository.DEFAULT_UPDATE_REPO }
     }
 }
 
@@ -428,5 +442,70 @@ class MainViewModelTest {
 
         vm.resetCustomShortcuts()
         assertEquals(WindowsKeyCatalog.defaultCustomShortcuts.size, vm.state.value.customShortcuts.size)
+    }
+
+    @Test
+    fun followSystemConfirmOnLeaveAndRemoteUpdaterHelpersWork() {
+        assertEquals("Follow System", ThemeMode.SYSTEM.label)
+
+        val repo = FakeHostRepository()
+        val vm = MainViewModel(repo, repo)
+        assertEquals(true, vm.state.value.confirmOnLeave)
+        assertEquals(ThemePreferenceRepository.DEFAULT_UPDATE_REPO, vm.state.value.updateRepo)
+
+        vm.setConfirmOnLeave(false)
+        assertEquals(false, repo.confirmOnLeave)
+        assertEquals(false, vm.state.value.confirmOnLeave)
+
+        vm.setUpdateRepo("1149CipherX/NOVA")
+        assertEquals("1149CipherX/NOVA", repo.updateRepo)
+        assertEquals("1149CipherX/PC-Connect", RemoteUpdater.normalizeRepoSlug("https://github.com/1149CipherX/PC-Connect/"))
+        assertEquals("1149CipherX/PC-Connect", RemoteUpdater.normalizeRepoSlug("https://github.com/1149CipherX/PC-Connect.git"))
+        assertEquals("1149CipherX/NOVA", RemoteUpdater.normalizeRepoSlug("1149CipherX/NOVA"))
+        assertEquals(RemoteUpdater.DEFAULT_REPO_SLUG, RemoteUpdater.normalizeRepoSlug("invalid"))
+
+        assertEquals(true, RemoteUpdater.isRemoteNewer("v1.2.0", "1.1.0"))
+        assertEquals(true, RemoteUpdater.isRemoteNewer("1.1.1", "1.1.0"))
+        assertEquals(false, RemoteUpdater.isRemoteNewer("v1.1.0", "1.1.0"))
+        assertEquals(false, RemoteUpdater.isRemoteNewer("1.0.9", "1.1.0"))
+
+        assertEquals("https://github.com/1149CipherX", RemoteUpdater.URL_GITHUB_PROFILE)
+        assertEquals("https://github.com/1149CipherX", RemoteUpdater.URL_SUPPORT)
+        assertEquals("https://github.com/1149CipherX/NOVA", RemoteUpdater.URL_PROJECT_NOVA)
+        assertEquals("https://github.com/1149CipherX/mini-projects", RemoteUpdater.URL_PROJECT_MINI)
+    }
+
+    @Test
+    fun protocolFileFramePayloadsRoundTripCleanly() {
+        val sample = "hello-pc".toByteArray(Charsets.UTF_8)
+        val chunkPayload = ProtocolCodec.buildFileChunkPayload("file-42", 128L, sample, sample.size)
+        val decodedChunk = ProtocolCodec.readMediaFrame(
+            java.io.ByteArrayInputStream(
+                java.nio.ByteBuffer.allocate(5 + chunkPayload.size)
+                    .order(java.nio.ByteOrder.BIG_ENDIAN)
+                    .put(ProtocolCodec.FRAME_FILE_CHUNK)
+                    .putInt(chunkPayload.size)
+                    .put(chunkPayload)
+                    .array(),
+            ),
+        ) as ProtocolCodec.MediaPacket.FileChunk
+        assertEquals("file-42", decodedChunk.fileId)
+        assertEquals(128L, decodedChunk.offset)
+        assertEquals("hello-pc", String(decodedChunk.data, Charsets.UTF_8))
+
+        val sha = "A".repeat(64)
+        val donePayload = ProtocolCodec.buildFileCompletePayload("file-42", sha)
+        val decodedDone = ProtocolCodec.readMediaFrame(
+            java.io.ByteArrayInputStream(
+                java.nio.ByteBuffer.allocate(5 + donePayload.size)
+                    .order(java.nio.ByteOrder.BIG_ENDIAN)
+                    .put(ProtocolCodec.FRAME_FILE_COMPLETE)
+                    .putInt(donePayload.size)
+                    .put(donePayload)
+                    .array(),
+            ),
+        ) as ProtocolCodec.MediaPacket.FileComplete
+        assertEquals("file-42", decodedDone.fileId)
+        assertEquals(sha, decodedDone.sha256Hex)
     }
 }

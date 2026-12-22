@@ -258,6 +258,39 @@ public static class FrameCodec
         return buffer;
     }
 
+    public static bool TryParseFileChunk(
+        byte[] payload,
+        out string fileId,
+        out long offset,
+        out ReadOnlyMemory<byte> data)
+    {
+        fileId = string.Empty;
+        offset = 0;
+        data = ReadOnlyMemory<byte>.Empty;
+        if (payload.Length < 12) return false;
+        var idLen = BinaryPrimitives.ReadInt32BigEndian(payload.AsSpan(0, 4));
+        if (idLen <= 0 || idLen > 256 || payload.Length < 4 + idLen + 8) return false;
+        fileId = Encoding.UTF8.GetString(payload, 4, idLen);
+        offset = BinaryPrimitives.ReadInt64BigEndian(payload.AsSpan(4 + idLen, 8));
+        data = payload.AsMemory(4 + idLen + 8);
+        return true;
+    }
+
+    public static bool TryParseFileComplete(
+        byte[] payload,
+        out string fileId,
+        out string sha256Hex)
+    {
+        fileId = string.Empty;
+        sha256Hex = string.Empty;
+        if (payload.Length < 5) return false;
+        var idLen = BinaryPrimitives.ReadInt32BigEndian(payload.AsSpan(0, 4));
+        if (idLen <= 0 || idLen > 256 || payload.Length < 4 + idLen) return false;
+        fileId = Encoding.UTF8.GetString(payload, 4, idLen);
+        sha256Hex = Encoding.ASCII.GetString(payload, 4 + idLen, payload.Length - (4 + idLen)).Trim();
+        return sha256Hex.Length > 0;
+    }
+
     private static async Task<bool> ReadExactlyAsync(
         Stream stream,
         byte[] buffer,

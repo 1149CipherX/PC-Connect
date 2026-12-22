@@ -9,8 +9,15 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>PcConnect.WindowsHost</RootNamespace>
     <AssemblyName>PcConnect.WindowsHost</AssemblyName>
+    <ApplicationIcon>Assets\PcConnectLogo.ico</ApplicationIcon>
+    <Version>1.2.0</Version>
+    <AssemblyVersion>1.2.0.0</AssemblyVersion>
+    <FileVersion>1.2.0.0</FileVersion>
+    <Product>PC Connect</Product>
+    <Authors>Sami (1149CipherX)</Authors>
   </PropertyGroup>
   <ItemGroup>
     <Resource Include="Assets\PcConnectLogo.png" />
+    <Resource Include="Assets\PcConnectLogo.ico" />
   </ItemGroup>
 </Project>

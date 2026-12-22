@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="PC Connect — Phone on Windows"
         Icon="pack://application:,,,/Assets/PcConnectLogo.png"
-        Width="1120" Height="850" MinWidth="820" MinHeight="660"
+        Width="1180" Height="880" MinWidth="860" MinHeight="680"
         WindowStartupLocation="CenterOwner"
         Background="{DynamicResource PageBackground}"
         PreviewTextInput="Window_PreviewTextInput"
@@ -11,12 +11,12 @@
         FontFamily="Segoe UI">
     <Grid Margin="18">
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="1.15*" />
-            <ColumnDefinition Width="0.85*" />
+            <ColumnDefinition x:Name="LeftScreenColumn" Width="1.15*" />
+            <ColumnDefinition x:Name="RightPanelColumn" Width="0.85*" />
         </Grid.ColumnDefinitions>
 
         <!-- Left: Live Android Phone Display Canvas -->
-        <Border Grid.Column="0" Style="{StaticResource CardBorder}" Margin="0,0,12,0" Padding="14">
+        <Border x:Name="LeftCanvasCard" Grid.Column="0" Style="{StaticResource CardBorder}" Margin="0,0,12,0" Padding="14">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
@@ -25,25 +25,36 @@
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
 
-                <Grid Margin="0,0,0,8">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <Ellipse x:Name="StatusDot" Width="9" Height="9" Fill="{DynamicResource StatusDot}" VerticalAlignment="Center" Margin="0,0,8,0" />
-                    <TextBlock Grid.Column="1" x:Name="StatusText" Text="Disconnected · Select a saved phone or scan Wi-Fi"
-                               Foreground="{DynamicResource Ink}" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center" TextWrapping="Wrap" />
-                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Border x:Name="VerifyBadgeBorder" Background="{DynamicResource BadgeBg}" CornerRadius="10" Padding="8,3" Margin="8,0,6,0" Visibility="Collapsed">
+                <DockPanel Margin="0,0,0,8" LastChildFill="True">
+                    <WrapPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                        <Border x:Name="BatteryBadgeBorder" Background="{DynamicResource SurfaceAlt}" BorderBrush="{DynamicResource Border}" BorderThickness="1" CornerRadius="10" Padding="8,3" Margin="0,0,6,2" Visibility="Collapsed">
+                            <TextBlock x:Name="BatteryBadgeText" Text="--%" Foreground="{DynamicResource Ink}" FontSize="11" FontWeight="SemiBold" />
+                        </Border>
+                        <Border x:Name="VerifyBadgeBorder" Background="{DynamicResource BadgeBg}" CornerRadius="10" Padding="8,3" Margin="0,0,6,2" Visibility="Collapsed">
                             <TextBlock x:Name="VerifyBadgeText" Text="Verified ✓" Foreground="{DynamicResource BadgeInk}" FontSize="11" FontWeight="Bold" />
                         </Border>
-                        <Button x:Name="PinTopButton" Content="Pin Top" Click="ToggleTopmost_Click" Padding="8,3" Margin="0,0,6,0"
+                        <Button x:Name="ViewOnlyButton" Content="Input On" Click="ToggleViewOnly_Click" Padding="8,3" Margin="0,0,6,2"
+                                ToolTip="Lock taps &amp; keys to avoid accidental phone presses"
                                 Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" FontSize="11" Cursor="Hand" />
-                        <Button Content="Save PNG" Click="SaveSnapshot_Click" Padding="8,3"
+                        <Button x:Name="RotateButton" Content="Rotate 0°" Click="RotateScreen_Click" Padding="8,3" Margin="0,0,6,2"
+                                ToolTip="Rotate viewer canvas 90 degrees for landscape phone apps"
                                 Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" FontSize="11" Cursor="Hand" />
+                        <Button x:Name="AudioButton" Content="Audio Off" Click="ToggleAudio_Click" Padding="8,3" Margin="0,0,6,2"
+                                ToolTip="Stream Android media audio to Windows speakers (Android 10+ with Audio permission)"
+                                Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" FontSize="11" Cursor="Hand" />
+                        <Button x:Name="FullscreenButton" Content="Full (F11)" Click="ToggleFullscreen_Click" Padding="8,3" Margin="0,0,6,2"
+                                Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" FontSize="11" Cursor="Hand" />
+                        <Button x:Name="PinTopButton" Content="Pin Top" Click="ToggleTopmost_Click" Padding="8,3" Margin="0,0,6,2"
+                                Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" FontSize="11" Cursor="Hand" />
+                        <Button Content="Save PNG" Click="SaveSnapshot_Click" Padding="8,3" Margin="0,0,0,2"
+                                Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" FontSize="11" Cursor="Hand" />
+                    </WrapPanel>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Ellipse x:Name="StatusDot" Width="9" Height="9" Fill="{DynamicResource StatusDot}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                        <TextBlock x:Name="StatusText" Text="Disconnected · Select a saved phone or scan Wi-Fi"
+                                   Foreground="{DynamicResource Ink}" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center" TextWrapping="Wrap" />
                     </StackPanel>
-                </Grid>
+                </DockPanel>
 
                 <Border x:Name="TouchWarningBanner" Grid.Row="1" Visibility="Collapsed"
                         Background="{DynamicResource StatusCardBg}" BorderBrush="{DynamicResource StatusCardBorder}" BorderThickness="1" CornerRadius="10" Padding="10,7" Margin="0,0,0,8">
@@ -52,18 +63,28 @@
                                Foreground="{DynamicResource StatusCardTitle}" FontSize="11" FontWeight="SemiBold" TextWrapping="Wrap" />
                 </Border>
 
-                <Border Grid.Row="2" Background="#070C14" BorderBrush="{DynamicResource Border}" BorderThickness="2" CornerRadius="18" ClipToBounds="True">
+                <Border x:Name="PhoneDropSurface" Grid.Row="2" Background="#070C14" BorderBrush="{DynamicResource Border}" BorderThickness="2" CornerRadius="18" ClipToBounds="True"
+                        AllowDrop="True" DragOver="PhoneDropSurface_DragOver" Drop="PhoneDropSurface_Drop">
                     <Grid>
                         <TextBlock x:Name="PlaceholderText"
-                                   Text="1. On PC Connect Android, tap 'Share Phone to PC'&#x0a;2. Click 'Scan Phones' or pick a previously Verified ✓ phone&#x0a;3. Click/drag screen to tap or swipe · Type on PC keyboard directly"
+                                   Text="1. On PC Connect Android, tap 'Share Phone to PC'&#x0a;2. Click 'Scan Phones' or pick a Verified ✓ phone&#x0a;3. Click to tap · Hold 0.5s for Long Press · Drag to swipe&#x0a;4. Drop any PC file right here to send &amp; save on Phone"
                                    Foreground="#93A8C6" FontSize="13" TextAlignment="Center"
                                    HorizontalAlignment="Center" VerticalAlignment="Center" Margin="20" />
-                        <Image x:Name="PhoneScreenImage" Stretch="Uniform"
-                               HorizontalAlignment="Center" VerticalAlignment="Center"
-                               Cursor="Hand" Focusable="True"
-                               MouseLeftButtonDown="PhoneScreenImage_MouseLeftButtonDown"
-                               MouseLeftButtonUp="PhoneScreenImage_MouseLeftButtonUp"
-                               MouseWheel="PhoneScreenImage_MouseWheel" />
+                        <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <Grid.LayoutTransform>
+                                <RotateTransform x:Name="ScreenRotateTransform" Angle="0" />
+                            </Grid.LayoutTransform>
+                            <Image x:Name="PhoneScreenImage" Stretch="Uniform"
+                                   Cursor="Hand" Focusable="True"
+                                   MouseLeftButtonDown="PhoneScreenImage_MouseLeftButtonDown"
+                                   MouseLeftButtonUp="PhoneScreenImage_MouseLeftButtonUp"
+                                   MouseRightButtonUp="PhoneScreenImage_MouseRightButtonUp"
+                                   MouseUp="PhoneScreenImage_MouseUp"
+                                   MouseWheel="PhoneScreenImage_MouseWheel" />
+                            <Canvas x:Name="TapRippleCanvas" IsHitTestVisible="False">
+                                <Ellipse x:Name="TapIndicator" Width="26" Height="26" Stroke="#18C8FF" StrokeThickness="2.5" Fill="#3318C8FF" Visibility="Collapsed" />
+                            </Canvas>
+                        </Grid>
                     </Grid>
                 </Border>
 
@@ -73,10 +94,10 @@
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
-                    <Button Content="◀ Back" Click="NavBack_Click" Focusable="False" Padding="0,9" Margin="0,0,6,0"
+                    <Button Content="◀ Back (Esc / Right-Click)" Click="NavBack_Click" Focusable="False" Padding="0,9" Margin="0,0,6,0"
                             Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}"
                             BorderBrush="{DynamicResource Border}" BorderThickness="1" FontWeight="SemiBold" Cursor="Hand" />
-                    <Button Grid.Column="1" Content="● Home" Click="NavHome_Click" Focusable="False" Padding="0,9" Margin="0,0,6,0"
+                    <Button Grid.Column="1" Content="● Home (Mid-Click)" Click="NavHome_Click" Focusable="False" Padding="0,9" Margin="0,0,6,0"
                             Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}"
                             BorderBrush="{DynamicResource Border}" BorderThickness="1" FontWeight="SemiBold" Cursor="Hand" />
                     <Button Grid.Column="2" Content="■ Recents" Click="NavRecents_Click" Focusable="False" Padding="0,9"
@@ -86,10 +107,10 @@
             </Grid>
         </Border>
 
-        <!-- Right: Saved/Verified Phones, Discovery, Hardware Controls, Typing & Quality -->
-        <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto">
+        <!-- Right: Saved Phones, Discovery, Files (PC<->Phone), Shortcuts, Typing & Quality -->
+        <ScrollViewer x:Name="RightPanelScroll" Grid.Column="1" VerticalScrollBarVisibility="Auto">
             <StackPanel>
-                <!-- Saved / Previously Verified Phones (matches PC-on-Phone Saved PCs workflow) -->
+                <!-- Saved / Previously Verified Phones -->
                 <Border Style="{StaticResource CardBorder}" Margin="0,0,0,12">
                     <StackPanel>
                         <Grid Margin="0,0,0,8">
@@ -214,6 +235,45 @@
                     </StackPanel>
                 </Border>
 
+                <!-- Opposite Mode File Transfer: Save Phone Files on PC & Send PC Files to Phone -->
+                <Border Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+                    <StackPanel>
+                        <DockPanel Margin="0,0,0,6">
+                            <Button DockPanel.Dock="Right" Content="Open PC Folder" Click="OpenSavedPhoneFolder_Click" Padding="9,4" Margin="8,0,0,0"
+                                    Background="{DynamicResource BadgeBg}" Foreground="{DynamicResource BadgeInk}" BorderBrush="{DynamicResource Border}" FontSize="11" FontWeight="SemiBold" Cursor="Hand" />
+                            <TextBlock Text="Files · Save on PC ⇄ Send to Phone" Style="{StaticResource SectionTitle}" VerticalAlignment="Center" />
+                        </DockPanel>
+                        <TextBlock Text="Save files from your Android phone onto PC, or pick/drop PC files to save on Android." Style="{StaticResource BodyCopy}" Margin="0,0,0,8" />
+
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Button Content="Send File to Phone" Click="SendFileToPhone_Click" Padding="10,7" Margin="0,0,6,0"
+                                    Background="{DynamicResource Accent}" Foreground="White" BorderThickness="0" FontSize="11" FontWeight="SemiBold" Cursor="Hand" />
+                            <Button Grid.Column="1" Content="Refresh Phone Files" Click="RefreshPhoneFiles_Click" Padding="10,7"
+                                    Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" FontSize="11" FontWeight="SemiBold" Cursor="Hand" />
+                        </Grid>
+
+                        <ListBox x:Name="PhoneFilesList" MaxHeight="110" Margin="0,0,0,6"
+                                 Background="{DynamicResource SurfaceAlt}" BorderBrush="{DynamicResource Border}"
+                                 Foreground="{DynamicResource Ink}" DisplayMemberPath="Display" />
+
+                        <Grid Margin="0,0,0,6">
+                            <Button Content="Save Selected Phone File on PC" Click="SaveSelectedPhoneFile_Click" Padding="10,7"
+                                    Background="{DynamicResource OnlineCardBg}" Foreground="{DynamicResource OnlineCardTitle}"
+                                    BorderBrush="{DynamicResource OnlineCardBorder}" BorderThickness="1" FontSize="11" FontWeight="SemiBold" Cursor="Hand" />
+                        </Grid>
+
+                        <ProgressBar x:Name="FileTransferProgressBar" Minimum="0" Maximum="100" Value="0" Height="6" Margin="0,0,0,5" Visibility="Collapsed"
+                                     Foreground="{DynamicResource Accent}" Background="{DynamicResource Border}" />
+                        <TextBlock x:Name="FileTransferStatusText" Text="Files saved on PC go to Downloads\PC Connect\From Phone"
+                                   Foreground="{DynamicResource MutedInk}" FontSize="11" TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Phone Controls & Shortcuts -->
                 <Border Style="{StaticResource CardBorder}" Margin="0,0,0,12">
                     <StackPanel>
                         <TextBlock Text="Phone Controls &amp; Shortcuts" Style="{StaticResource SectionTitle}" Margin="0,0,0,10" />
@@ -242,6 +302,12 @@
                                     Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" Cursor="Hand" />
                             <Button Content="⏭ Next" Click="MediaNext_Click" Focusable="False" Padding="6,7" Margin="0,0,0,5"
                                     Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" Cursor="Hand" />
+                            <Button Content="Copy (Ctrl+C)" Click="KeyCopy_Click" Focusable="False" Padding="6,7" Margin="0,0,5,5"
+                                    Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" Cursor="Hand" />
+                            <Button Content="Cut (Ctrl+X)" Click="KeyCut_Click" Focusable="False" Padding="6,7" Margin="0,0,5,5"
+                                    Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" Cursor="Hand" />
+                            <Button Content="Clear Field" Click="KeyClear_Click" Focusable="False" Padding="6,7" Margin="0,0,0,5"
+                                    Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" Cursor="Hand" />
                             <Button Content="PhoneShot" Click="NavScreenshot_Click" Focusable="False" Padding="6,7" Margin="0,0,5,0"
                                     Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" Cursor="Hand" />
                             <Button Content="Select All" Click="KeySelectAll_Click" Focusable="False" Padding="6,7" Margin="0,0,5,0"
@@ -252,9 +318,14 @@
                     </StackPanel>
                 </Border>
 
+                <!-- Typing & 2-Way Clipboard -->
                 <Border Style="{StaticResource CardBorder}" Margin="0,0,0,12">
                     <StackPanel>
-                        <TextBlock Text="Type Text &amp; Clipboard" Style="{StaticResource SectionTitle}" Margin="0,0,0,8" />
+                        <DockPanel Margin="0,0,0,8">
+                            <CheckBox x:Name="AutoClipboardCheck" DockPanel.Dock="Right" Content="Auto-sync PC Clipboard" IsChecked="True"
+                                      Foreground="{DynamicResource Ink}" FontSize="11" VerticalAlignment="Center" />
+                            <TextBlock Text="Type Text &amp; Clipboard" Style="{StaticResource SectionTitle}" />
+                        </DockPanel>
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -268,19 +339,23 @@
                         <Grid Margin="0,8,0,0">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <Button Content="Send PC Clipboard" Click="SendClipboard_Click" Focusable="False" Padding="10,7" Margin="0,0,6,0"
+                            <Button Content="Send PC Clip" Click="SendClipboard_Click" Focusable="False" Padding="8,7" Margin="0,0,5,0"
                                     Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" Cursor="Hand" />
-                            <Button Grid.Column="1" Content="Enter" Click="KeyEnter_Click" Focusable="False" Padding="10,7" Margin="0,0,6,0"
+                            <Button Grid.Column="1" Content="Pull Phone Clip" Click="PullClipboard_Click" Focusable="False" Padding="8,7" Margin="0,0,5,0"
                                     Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" Cursor="Hand" />
-                            <Button Grid.Column="2" Content="Bksp" Click="KeyBackspace_Click" Focusable="False" Padding="10,7"
+                            <Button Grid.Column="2" Content="Enter" Click="KeyEnter_Click" Focusable="False" Padding="9,7" Margin="0,0,5,0"
+                                    Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" Cursor="Hand" />
+                            <Button Grid.Column="3" Content="Bksp" Click="KeyBackspace_Click" Focusable="False" Padding="9,7"
                                     Background="{DynamicResource SurfaceAlt}" Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Border}" Cursor="Hand" />
                         </Grid>
                     </StackPanel>
                 </Border>
 
+                <!-- Stream & Battery Saver -->
                 <Border Style="{StaticResource CardBorder}">
                     <StackPanel>
                         <Grid Margin="0,0,0,8">

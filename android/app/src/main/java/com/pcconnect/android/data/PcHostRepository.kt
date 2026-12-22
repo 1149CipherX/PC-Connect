@@ -12,7 +12,7 @@ import org.json.JSONObject
 import java.util.UUID
 
 enum class ThemeMode(val label: String) {
-    SYSTEM("System"),
+    SYSTEM("Follow System"),
     LIGHT("Light"),
     DARK("Dark"),
 }
@@ -68,6 +68,14 @@ interface ThemePreferenceRepository {
     fun saveExperimentalDirectTouchZoom(enabled: Boolean) = Unit
     fun loadKeepScreenAwake(): Boolean = true
     fun saveKeepScreenAwake(enabled: Boolean) = Unit
+    fun loadConfirmOnLeave(): Boolean = true
+    fun saveConfirmOnLeave(enabled: Boolean) = Unit
+    fun loadUpdateRepo(): String = DEFAULT_UPDATE_REPO
+    fun saveUpdateRepo(repo: String) = Unit
+
+    companion object {
+        const val DEFAULT_UPDATE_REPO = "1149CipherX/PC-Connect"
+    }
 }
 
 /** Local-only persistence for saved endpoints, pinned host identities, and UI/stream preferences. */
@@ -282,6 +290,22 @@ class SharedPreferencesPcHostRepository(context: Context) :
         preferences.edit().putBoolean(KEY_KEEP_SCREEN_AWAKE, enabled).apply()
     }
 
+    override fun loadConfirmOnLeave(): Boolean =
+        preferences.getBoolean(KEY_CONFIRM_ON_LEAVE, true)
+
+    override fun saveConfirmOnLeave(enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_CONFIRM_ON_LEAVE, enabled).apply()
+    }
+
+    override fun loadUpdateRepo(): String =
+        preferences.getString(KEY_UPDATE_REPO, null)?.takeIf { it.isNotBlank() }
+            ?: ThemePreferenceRepository.DEFAULT_UPDATE_REPO
+
+    override fun saveUpdateRepo(repo: String) {
+        val cleaned = repo.trim().ifBlank { ThemePreferenceRepository.DEFAULT_UPDATE_REPO }
+        preferences.edit().putString(KEY_UPDATE_REPO, cleaned).apply()
+    }
+
     private companion object {
         const val PREFERENCES_NAME = "pc_connect_hosts"
         const val KEY_HOSTS = "saved_hosts"
@@ -297,5 +321,7 @@ class SharedPreferencesPcHostRepository(context: Context) :
         const val KEY_EXP_LANDSCAPE = "exp_landscape"
         const val KEY_EXP_DIRECT_TOUCH_ZOOM = "exp_direct_touch_zoom"
         const val KEY_KEEP_SCREEN_AWAKE = "keep_screen_awake"
+        const val KEY_CONFIRM_ON_LEAVE = "confirm_on_leave"
+        const val KEY_UPDATE_REPO = "update_repo"
     }
 }

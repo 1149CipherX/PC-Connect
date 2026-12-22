@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.lifecycle.viewModelScope
 import com.pcconnect.android.data.AndroidPhoneFileStore
 import com.pcconnect.android.data.PcHostRepository
@@ -40,6 +41,9 @@ import com.pcconnect.android.notifications.NotificationDispatcher
 import com.pcconnect.android.phonehost.PhoneControlAccessibilityService
 import com.pcconnect.android.phonehost.PhoneHostEngine
 import com.pcconnect.android.phonehost.PhoneHostSnapshot
+import com.pcconnect.android.update.InstallLaunchResult
+import com.pcconnect.android.update.RemoteReleaseInfo
+import com.pcconnect.android.update.RemoteUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -100,6 +104,15 @@ data class PcConnectUiState(
     val bluetoothMessage: String? = null,
     val bluetoothNeedsPermission: Boolean = false,
     val customShortcuts: List<CustomShortcut> = WindowsKeyCatalog.defaultCustomShortcuts,
+    val confirmOnLeave: Boolean = true,
+    val showLeaveSessionDialog: Boolean = false,
+    val pendingLeaveLabel: String? = null,
+    val updateRepo: String = ThemePreferenceRepository.DEFAULT_UPDATE_REPO,
+    val isCheckingUpdate: Boolean = false,
+    val isDownloadingUpdate: Boolean = false,
+    val updateProgress: Int = 0,
+    val updateStatusMessage: String = "Current version v${RemoteUpdater.APP_VERSION}. Tap Check Updates to query GitHub Releases.",
+    val availableRelease: RemoteReleaseInfo? = null,
 )
 
 class MainViewModel(
@@ -139,6 +152,8 @@ class MainViewModel(
             experimentalDirectTouchZoom = themePreferences.loadExperimentalDirectTouchZoom(),
             keepScreenAwake = themePreferences.loadKeepScreenAwake(),
             showWalkthrough = !themePreferences.loadHasSeenWalkthrough(),
+            confirmOnLeave = themePreferences.loadConfirmOnLeave(),
+            updateRepo = themePreferences.loadUpdateRepo(),
         ),
     )
     val state: StateFlow<PcConnectUiState> = mutableState.asStateFlow()
@@ -607,7 +622,133 @@ class MainViewModel(
         mutableState.value = mutableState.value.copy(
             isFullscreenSession = false,
             isLandscapeSession = false,
+            showLeaveSessionDialog = false,
+            pendingLeaveLabel = null,
         )
+    }
+
+    fun setConfirmOnLeave(enabled: Boolean) {
+        themePreferences.saveConfirmOnLeave(enabled)
+        mutableState.value = mutableState.value.copy(
+            confirmOnLeave = enabled,
+            showLeaveSessionDialog = if (enabled) mutableState.value.showLeaveSessionDialog else false,
+            pendingLeaveLabel = if (enabled) mutableState.value.pendingLeaveLabel else null,
+        )
+    }
+
+    fun requestLeaveSession(label: String = "Leave your active PC connection?") {
+        val sessionActive = client.sessionState.value.state != ConnectionState.DISCONNECTED
+        if (!mutableState.value.confirmOnLeave || !sessionActive) {
+            disconnectSession()
+            return
+        }
+        mutableState.value = mutableState.value.copy(
+            showLeaveSessionDialog = true,
+            pendingLeaveLabel = label,
+        )
+    }
+
+    fun stayInSession() {
+        mutableState.value = mutableState.value.copy(
+            showLeaveSessionDialog = false,
+            pendingLeaveLabel = null,
+        )
+    }
+
+    fun confirmLeaveSession() {
+        disconnectSession()
+    }
+
+    fun setUpdateRepo(repo: String) {
+        mutableState.value = mutableState.value.copy(updateRepo = repo)
+        themePreferences.saveUpdateRepo(repo)
+    }
+
+    fun checkForUpdates() {
+        if (mutableState.value.isCheckingUpdate || mutableState.value.isDownloadingUpdate) return
+        val repoSlug = RemoteUpdater.normalizeRepoSlug(mutableState.value.updateRepo)
+        mutableState.value = mutableState.value.copy(
+            updateRepo = repoSlug,
+            isCheckingUpdate = true,
+            updateStatusMessage = "Checking $repoSlug for latest APK release...",
+        )
+        themePreferences.saveUpdateRepo(repoSlug)
+
+        viewModelScope.launch {
+            val result = RemoteUpdater.checkLatestRelease(repoSlug)
+            result.fold(
+                onSuccess = { release ->
+                    val status = when {
+                        release.isNewer && release.downloadUrl != null ->
+                            "Update available: v${release.version} (${release.assetName ?: "APK ready"})."
+                        release.isNewer ->
+                            "Found v${release.version}, but this release has no .apk asset attached."
+                        else ->
+                            "Up to date (v${RemoteUpdater.APP_VERSION}, latest v${release.version})."
+                    }
+                    mutableState.value = mutableState.value.copy(
+                        isCheckingUpdate = false,
+                        availableRelease = release,
+                        updateStatusMessage = status,
+                    )
+                },
+                onFailure = { err ->
+                    mutableState.value = mutableState.value.copy(
+                        isCheckingUpdate = false,
+                        availableRelease = null,
+                        updateStatusMessage = err.message ?: "Unable to check GitHub Releases.",
+                    )
+                },
+            )
+        }
+    }
+
+    fun downloadAndInstallUpdate(context: Context) {
+        val release = mutableState.value.availableRelease
+        val apkUrl = release?.downloadUrl
+        if (apkUrl.isNullOrBlank()) {
+            mutableState.value = mutableState.value.copy(
+                updateStatusMessage = "No downloadable .apk asset found in that release.",
+            )
+            return
+        }
+        if (mutableState.value.isDownloadingUpdate) return
+        val appContext = context.applicationContext
+        mutableState.value = mutableState.value.copy(
+            isDownloadingUpdate = true,
+            updateProgress = 0,
+            updateStatusMessage = "Downloading v${release.version} APK...",
+        )
+        viewModelScope.launch {
+            val dl = RemoteUpdater.downloadApk(appContext, apkUrl, release.assetName) { pct ->
+                mutableState.value = mutableState.value.copy(updateProgress = pct)
+            }
+            dl.fold(
+                onSuccess = { apkFile ->
+                    val launched = RemoteUpdater.launchApkInstaller(appContext, apkFile)
+                    val msg = when (launched) {
+                        InstallLaunchResult.INSTALLER_LAUNCHED ->
+                            "Update v${release.version} downloaded — confirm Android installer prompt."
+                        InstallLaunchResult.NEEDS_UNKNOWN_SOURCES_PERMISSION ->
+                            "Allow 'Install unknown apps' for PC Connect, then tap Download & Install again."
+                        InstallLaunchResult.FAILED ->
+                            "Downloaded to ${apkFile.name}, but Android could not open package installer."
+                    }
+                    mutableState.value = mutableState.value.copy(
+                        isDownloadingUpdate = false,
+                        updateProgress = 100,
+                        updateStatusMessage = msg,
+                    )
+                },
+                onFailure = { err ->
+                    mutableState.value = mutableState.value.copy(
+                        isDownloadingUpdate = false,
+                        updateProgress = 0,
+                        updateStatusMessage = err.message ?: "Failed to download update APK.",
+                    )
+                },
+            )
+        }
     }
 
     fun toggleTouchpadMode() {
@@ -715,6 +856,9 @@ class MainViewModel(
     fun refreshSharedFiles() = client.requestSharedFiles()
 
     fun downloadSharedFile(fileName: String) = client.pullSharedFile(fileName)
+
+    fun sendFileToPc(uri: Uri, contentResolver: android.content.ContentResolver) =
+        client.pushFileToPc(uri, contentResolver)
 
     fun clearFileMessage() = client.clearFileMessage()
 

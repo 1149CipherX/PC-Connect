@@ -1,13 +1,25 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Windows.Media.Imaging;
 
 namespace PcConnect.WindowsHost.Services;
+
+public sealed record PhoneFileEntry(string Name, long SizeBytes)
+{
+    public string SizeLabel => SizeBytes < 1024
+        ? $"{SizeBytes} B"
+        : SizeBytes < 1024 * 1024
+            ? $"{SizeBytes / 1024.0:0.#} KB"
+            : $"{SizeBytes / (1024.0 * 1024.0):0.#} MB";
+    public string Display => $"{Name} ({SizeLabel})";
+}
 
 public sealed record DiscoveredPhoneItem(
     string PhoneId,
@@ -50,9 +62,15 @@ public sealed class PhoneViewerService : IDisposable
     public const int PhoneDiscoveryPort = 48254;
     public const int PhoneTcpPort = 48255;
     private const byte FrameScreen = 0x01;
+    private const byte FrameAudioPcm16 = 0x02;
+    private const byte FrameFileChunk = 0x03;
+    private const byte FrameFileComplete = 0x04;
     private const byte FrameControlJson = 0x10;
+    private const long MaxTransferFileBytes = 150L * 1024 * 1024;
 
     private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly WindowsPcmPlayer _audioPlayer = new();
+    private readonly ConcurrentDictionary<string, IncomingPhoneDownload> _incomingDownloads = new(StringComparer.Ordinal);
     private readonly string _savedPhonesPath;
     private readonly string _legacyTokenStorePath;
     private readonly List<SavedPhoneRecord> _savedPhones = new();
@@ -69,9 +87,16 @@ public sealed class PhoneViewerService : IDisposable
         Directory.CreateDirectory(dir);
         _savedPhonesPath = Path.Combine(dir, "saved_phones.json");
         _legacyTokenStorePath = Path.Combine(dir, "phone_viewer_tokens.json");
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        PcSaveFolder = Path.Combine(
+            string.IsNullOrWhiteSpace(userProfile) ? Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments) : userProfile,
+            "Downloads",
+            "PC Connect",
+            "From Phone");
         LoadSavedPhones();
     }
 
+    public string PcSaveFolder { get; }
     public bool IsConnected { get; private set; }
     public bool AccessibilityReady { get; private set; }
     public bool ActivePhoneVerified { get; private set; }
@@ -79,6 +104,9 @@ public sealed class PhoneViewerService : IDisposable
     public string? ConnectedPhoneName { get; private set; }
     public int CurrentFps { get; private set; }
     public int? LatencyMs { get; private set; }
+    public int? PhoneBatteryPct { get; private set; }
+    public bool PhoneIsCharging { get; private set; }
+    public bool AudioEnabled { get; set; }
 
     public IReadOnlyList<SavedPhoneRecord> GetSavedPhones() =>
         _savedPhones.OrderByDescending(p => p.LastConnectedAtUtc).ToList();
@@ -86,9 +114,12 @@ public sealed class PhoneViewerService : IDisposable
     public event Action<BitmapImage, int, int>? FrameReceived;
     public event Action<string, bool>? StatusChanged; // message, isConnected
     public event Action<string>? ClipboardReceived;
-    public event Action<int?>? TelemetryUpdated;
+    public event Action<int?, int?, bool>? TelemetryUpdated;
     public event Action<string, bool>? ControlStatusUpdated; // reason, accessibilityReady
     public event Action? SavedPhonesChanged;
+    public event Action<List<PhoneFileEntry>>? PhoneFilesUpdated;
+    public event Action<string, int>? FileTransferProgressChanged;
+    public event Action<string, bool>? FileTransferCompleted;
 
     public async Task<List<DiscoveredPhoneItem>> DiscoverPhonesAsync(CancellationToken cancellationToken = default)
     {
@@ -284,6 +315,9 @@ public sealed class PhoneViewerService : IDisposable
 
     public void SendTap(double nx, double ny) => _ = SendJsonAsync(new { type = "PHONE_TAP", x = nx, y = ny });
 
+    public void SendLongPress(double nx, double ny, long durationMs = 650) =>
+        _ = SendJsonAsync(new { type = "PHONE_LONG_PRESS", x = nx, y = ny, durationMs });
+
     public void SendSwipe(double x1, double y1, double x2, double y2, long durationMs = 240) =>
         _ = SendJsonAsync(new { type = "PHONE_SWIPE", x1, y1, x2, y2, durationMs });
 
@@ -313,8 +347,97 @@ public sealed class PhoneViewerService : IDisposable
         }
     }
 
-    public void SendStreamPrefs(int maxWidth, int jpegQuality, int targetFps, bool screenEnabled) =>
-        _ = SendJsonAsync(new { type = "PHONE_PREFS", maxWidth, jpegQuality, targetFps, screenEnabled });
+    public void RequestPhoneClipboard() => _ = SendJsonAsync(new { type = "PHONE_CLIPBOARD_PULL" });
+
+    public void RequestPhoneFiles() => _ = SendJsonAsync(new { type = "PHONE_FILE_LIST_REQUEST" });
+
+    public void PullPhoneFile(string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName) || !IsConnected) return;
+        FileTransferProgressChanged?.Invoke($"Requesting {fileName} from phone…", 0);
+        _ = SendJsonAsync(new { type = "PHONE_FILE_PULL_REQUEST", fileName });
+    }
+
+    public async Task<(bool Succeeded, string Message)> SendFileToPhoneAsync(string filePath)
+    {
+        var stream = _stream;
+        if (!IsConnected || stream is null)
+        {
+            return (false, "Connect to your Android phone first.");
+        }
+        if (!File.Exists(filePath))
+        {
+            return (false, "Selected file does not exist.");
+        }
+
+        var info = new FileInfo(filePath);
+        if (info.Length <= 0 || info.Length > MaxTransferFileBytes)
+        {
+            return (false, "File must be between 1 byte and 150 MB.");
+        }
+
+        var fileId = Guid.NewGuid().ToString("N");
+        var token = _cts?.Token ?? CancellationToken.None;
+        try
+        {
+            FileTransferProgressChanged?.Invoke($"Sending {info.Name} to phone…", 0);
+            await SendJsonAsync(new
+            {
+                type = "PHONE_FILE_PUSH_OFFER",
+                fileId,
+                fileName = info.Name,
+                fileSize = info.Length,
+            }).ConfigureAwait(false);
+
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            await using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, true);
+            var buf = new byte[64 * 1024];
+            long offset = 0;
+
+            while (!token.IsCancellationRequested && IsConnected)
+            {
+                var read = await fs.ReadAsync(buf, token).ConfigureAwait(false);
+                if (read <= 0) break;
+                sha.AppendData(buf, 0, read);
+                var payload = Protocol.FrameCodec.BuildFileChunkPayload(fileId, offset, buf.AsSpan(0, read));
+                await WriteTaggedFrameAsync(stream, FrameFileChunk, payload, token).ConfigureAwait(false);
+                offset += read;
+                var pct = (int)Math.Clamp(offset * 100 / info.Length, 0, 100);
+                FileTransferProgressChanged?.Invoke($"Sending {info.Name} to phone… {pct}%", pct);
+            }
+
+            var shaHex = Convert.ToHexString(sha.GetHashAndReset());
+            var donePayload = Protocol.FrameCodec.BuildFileCompletePayload(fileId, shaHex);
+            await WriteTaggedFrameAsync(stream, FrameFileComplete, donePayload, token).ConfigureAwait(false);
+            return (true, $"Sent {info.Name} ({offset} bytes) — awaiting phone SHA-256 save confirmation.");
+        }
+        catch (Exception ex)
+        {
+            FileTransferCompleted?.Invoke($"Failed to send {info.Name}: {ex.Message}", false);
+            return (false, ex.Message);
+        }
+    }
+
+    public void SendStreamPrefs(int maxWidth, int jpegQuality, int targetFps, bool screenEnabled, bool? audioEnabled = null)
+    {
+        if (audioEnabled.HasValue)
+        {
+            AudioEnabled = audioEnabled.Value;
+            if (!AudioEnabled)
+            {
+                _audioPlayer.Stop();
+            }
+        }
+        _ = SendJsonAsync(new
+        {
+            type = "PHONE_PREFS",
+            maxWidth,
+            jpegQuality,
+            targetFps,
+            screenEnabled,
+            audioEnabled = AudioEnabled,
+        });
+    }
 
     public void Disconnect(string? reason = null)
     {
@@ -337,6 +460,18 @@ public sealed class PhoneViewerService : IDisposable
         ConnectedPhoneName = null;
         CurrentFps = 0;
         LatencyMs = null;
+        PhoneBatteryPct = null;
+        PhoneIsCharging = false;
+        _audioPlayer.Stop();
+        foreach (var kv in _incomingDownloads)
+        {
+            if (_incomingDownloads.TryRemove(kv.Key, out var dl))
+            {
+                try { dl.Stream.Dispose(); } catch { }
+                try { dl.Sha.Dispose(); } catch { }
+                try { if (File.Exists(dl.TempPath)) File.Delete(dl.TempPath); } catch { }
+            }
+        }
         try { _cts?.Cancel(); } catch { }
         try { _stream?.Dispose(); } catch { }
         try { _client?.Dispose(); } catch { }
@@ -376,6 +511,61 @@ public sealed class PhoneViewerService : IDisposable
                     bmp.Freeze();
                     FrameReceived?.Invoke(bmp, CurrentFps, bmp.PixelWidth);
                 }
+                else if (packet.Value.Type == FrameAudioPcm16)
+                {
+                    if (AudioEnabled && packet.Value.Payload.Length > 8)
+                    {
+                        var sampleRate = BinaryPrimitives.ReadInt32BigEndian(packet.Value.Payload.AsSpan(0, 4));
+                        var channels = BinaryPrimitives.ReadInt16BigEndian(packet.Value.Payload.AsSpan(4, 2));
+                        var bits = BinaryPrimitives.ReadInt16BigEndian(packet.Value.Payload.AsSpan(6, 2));
+                        var pcm = new byte[packet.Value.Payload.Length - 8];
+                        Buffer.BlockCopy(packet.Value.Payload, 8, pcm, 0, pcm.Length);
+                        _audioPlayer.PlayChunk(sampleRate, channels, bits, pcm);
+                    }
+                }
+                else if (packet.Value.Type == FrameFileChunk)
+                {
+                    if (Protocol.FrameCodec.TryParseFileChunk(packet.Value.Payload, out var fileId, out _, out var data) &&
+                        _incomingDownloads.TryGetValue(fileId, out var dl))
+                    {
+                        await dl.Stream.WriteAsync(data, token).ConfigureAwait(false);
+                        dl.Sha.AppendData(data.Span);
+                        dl.ReceivedBytes += data.Length;
+                        var pct = dl.TotalBytes > 0 ? (int)Math.Clamp(dl.ReceivedBytes * 100 / dl.TotalBytes, 0, 100) : 0;
+                        FileTransferProgressChanged?.Invoke($"Saving {dl.FileName} on PC… {pct}%", pct);
+                    }
+                }
+                else if (packet.Value.Type == FrameFileComplete)
+                {
+                    if (Protocol.FrameCodec.TryParseFileComplete(packet.Value.Payload, out var fileId, out var expectedSha) &&
+                        _incomingDownloads.TryRemove(fileId, out var dl))
+                    {
+                        try
+                        {
+                            await dl.Stream.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                            dl.Stream.Dispose();
+                            var actualSha = Convert.ToHexString(dl.Sha.GetHashAndReset());
+                            dl.Sha.Dispose();
+                            if (!string.Equals(actualSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                            {
+                                try { if (File.Exists(dl.TempPath)) File.Delete(dl.TempPath); } catch { }
+                                FileTransferCompleted?.Invoke($"Checksum mismatch saving {dl.FileName}.", false);
+                            }
+                            else
+                            {
+                                Directory.CreateDirectory(PcSaveFolder);
+                                var dest = ResolveUniquePcPath(PcSaveFolder, dl.FileName);
+                                File.Move(dl.TempPath, dest);
+                                FileTransferCompleted?.Invoke($"Saved on PC: {Path.GetFileName(dest)}", true);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            try { if (File.Exists(dl.TempPath)) File.Delete(dl.TempPath); } catch { }
+                            FileTransferCompleted?.Invoke($"Could not save {dl.FileName}: {ex.Message}", false);
+                        }
+                    }
+                }
                 else if (packet.Value.Type == FrameControlJson)
                 {
                     using var doc = JsonDocument.Parse(packet.Value.Payload);
@@ -383,12 +573,19 @@ public sealed class PhoneViewerService : IDisposable
                     var type = root.TryGetProperty("type", out var tEl) ? tEl.GetString() : null;
                     if (type == "PHONE_PONG")
                     {
+                        int? rtt = null;
                         if (root.TryGetProperty("ts", out var tsEl))
                         {
-                            var rtt = (int)Math.Clamp(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - tsEl.GetInt64(), 1, 9999);
+                            rtt = (int)Math.Clamp(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - tsEl.GetInt64(), 1, 9999);
                             LatencyMs = rtt;
-                            TelemetryUpdated?.Invoke(rtt);
                         }
+                        if (root.TryGetProperty("batteryPct", out var bEl))
+                        {
+                            var bVal = bEl.GetInt32();
+                            PhoneBatteryPct = bVal >= 0 ? bVal : null;
+                        }
+                        PhoneIsCharging = root.TryGetProperty("isCharging", out var chEl) && chEl.GetBoolean();
+                        TelemetryUpdated?.Invoke(LatencyMs, PhoneBatteryPct, PhoneIsCharging);
                         if (root.TryGetProperty("accessibilityReady", out var acEl))
                         {
                             var ready = acEl.GetBoolean();
@@ -411,6 +608,51 @@ public sealed class PhoneViewerService : IDisposable
                     {
                         var text = txtEl.GetString();
                         if (!string.IsNullOrEmpty(text)) ClipboardReceived?.Invoke(text);
+                    }
+                    else if (type == "PHONE_FILE_LIST_RESPONSE" && root.TryGetProperty("files", out var filesEl))
+                    {
+                        var entries = new List<PhoneFileEntry>();
+                        foreach (var item in filesEl.EnumerateArray())
+                        {
+                            var name = item.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
+                            var size = item.TryGetProperty("sizeBytes", out var sEl) ? sEl.GetInt64() : 0L;
+                            if (!string.IsNullOrWhiteSpace(name))
+                            {
+                                entries.Add(new PhoneFileEntry(name, size));
+                            }
+                        }
+                        PhoneFilesUpdated?.Invoke(entries);
+                    }
+                    else if (type == "PHONE_FILE_OFFER")
+                    {
+                        var fileId = root.TryGetProperty("fileId", out var fidEl) ? fidEl.GetString() : null;
+                        var fileName = root.TryGetProperty("fileName", out var fnEl) ? fnEl.GetString() : null;
+                        var fileSize = root.TryGetProperty("fileSize", out var fsEl) ? fsEl.GetInt64() : 0L;
+                        if (!string.IsNullOrWhiteSpace(fileId) && !string.IsNullOrWhiteSpace(fileName))
+                        {
+                            var safeName = SanitizeFileName(fileName);
+                            var tmp = Path.Combine(Path.GetTempPath(), $"pcconnect_phone_rx_{Guid.NewGuid():N}.part");
+                            var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, true);
+                            _incomingDownloads[fileId] = new IncomingPhoneDownload(
+                                fileId,
+                                safeName,
+                                fileSize,
+                                tmp,
+                                fs,
+                                IncrementalHash.CreateHash(HashAlgorithmName.SHA256));
+                            FileTransferProgressChanged?.Invoke($"Saving {safeName} on PC… 0%", 0);
+                        }
+                    }
+                    else if (type == "PHONE_FILE_PUSH_ACK")
+                    {
+                        var fn = root.TryGetProperty("fileName", out var fnEl) ? fnEl.GetString() ?? "file" : "file";
+                        var loc = root.TryGetProperty("location", out var lEl) ? lEl.GetString() ?? "Downloads/PC Connect" : "Downloads/PC Connect";
+                        FileTransferCompleted?.Invoke($"Saved on phone: {fn} ({loc})", true);
+                    }
+                    else if (type == "PHONE_FILE_ERROR")
+                    {
+                        var reason = root.TryGetProperty("reason", out var rEl) ? rEl.GetString() ?? "File transfer failed." : "File transfer failed.";
+                        FileTransferCompleted?.Invoke(reason, false);
                     }
                 }
             }
@@ -610,5 +852,59 @@ public sealed class PhoneViewerService : IDisposable
         }
     }
 
-    public void Dispose() => Disconnect();
+    private static string SanitizeFileName(string raw)
+    {
+        var baseName = Path.GetFileName(raw.Trim());
+        var invalid = Path.GetInvalidFileNameChars();
+        var cleaned = new string(baseName.Select(c => Array.IndexOf(invalid, c) >= 0 ? '_' : c).ToArray()).Trim();
+        return string.IsNullOrWhiteSpace(cleaned) ? $"phone_file_{DateTime.Now:yyyyMMdd_HHmmss}" : cleaned;
+    }
+
+    private static string ResolveUniquePcPath(string dir, string fileName)
+    {
+        var candidate = Path.Combine(dir, fileName);
+        if (!File.Exists(candidate)) return candidate;
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        var ext = Path.GetExtension(fileName);
+        var i = 1;
+        while (File.Exists(candidate))
+        {
+            candidate = Path.Combine(dir, $"{stem} ({i}){ext}");
+            i++;
+        }
+        return candidate;
+    }
+
+    public void Dispose()
+    {
+        Disconnect();
+        _audioPlayer.Dispose();
+    }
+
+    private sealed class IncomingPhoneDownload
+    {
+        public IncomingPhoneDownload(
+            string fileId,
+            string fileName,
+            long totalBytes,
+            string tempPath,
+            FileStream stream,
+            IncrementalHash sha)
+        {
+            FileId = fileId;
+            FileName = fileName;
+            TotalBytes = totalBytes;
+            TempPath = tempPath;
+            Stream = stream;
+            Sha = sha;
+        }
+
+        public string FileId { get; }
+        public string FileName { get; }
+        public long TotalBytes { get; }
+        public string TempPath { get; }
+        public FileStream Stream { get; }
+        public IncrementalHash Sha { get; }
+        public long ReceivedBytes { get; set; }
+    }
 }

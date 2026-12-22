@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Windows;
@@ -29,11 +30,16 @@ public sealed class PendingRequestItem
 public sealed class DashboardViewModel : INotifyPropertyChanged
 {
     private readonly PcConnectHostEngine _engine;
+    private readonly WindowsSettingsStore _settingsStore = new();
+    private readonly HostUiSettings _settings;
+    private readonly RemoteUpdateService _updater = new();
     private readonly Action<HostThemeStyle, bool>? _onThemeChanged;
     private readonly Action<string, string, bool>? _onNotify;
     private readonly Action? _onOpenPhoneViewer;
+    private readonly Action? _onShutdownRequested;
     private readonly Dispatcher? _dispatcher;
     private readonly HashSet<string> _notifiedRequestIds = new();
+    private RemoteReleaseInfo? _pendingRelease;
     private string? _lastActiveDeviceName;
     private int _lastPairedCount = -1;
 
@@ -50,8 +56,17 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     private bool _hasActiveSession;
     private bool _isRefreshing;
     private bool _isDarkTheme;
+    private HostThemeMode _themeMode = HostThemeMode.FollowSystem;
     private HostThemeStyle _themeStyle = HostThemeStyle.NeonTech;
     private bool _notificationsEnabled = true;
+    private bool _confirmOnLeave = true;
+    private bool _minimizeToTrayOnClose;
+    private string _updateRepo = RemoteUpdateService.DefaultRepo;
+    private string _updateStatusMessage = $"Current version v{RemoteUpdateService.GetCurrentVersionString()} · Ready to check GitHub Releases";
+    private bool _isCheckingUpdate;
+    private bool _isDownloadingUpdate;
+    private bool _isUpdateAvailable;
+    private int _updateProgress;
     private bool _hasNotificationBanner;
     private string _notificationTitle = string.Empty;
     private string _notificationBody = string.Empty;
@@ -65,21 +80,36 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
         PcConnectHostEngine engine,
         Action<HostThemeStyle, bool>? onThemeChanged = null,
         Action<string, string, bool>? onNotify = null,
-        Action? onOpenPhoneViewer = null)
+        Action? onOpenPhoneViewer = null,
+        Action? onShutdownRequested = null)
     {
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _onThemeChanged = onThemeChanged;
         _onNotify = onNotify;
         _onOpenPhoneViewer = onOpenPhoneViewer;
+        _onShutdownRequested = onShutdownRequested;
         _dispatcher = System.Windows.Application.Current?.Dispatcher;
+
+        _settings = _settingsStore.Load();
+        _themeMode = _settings.ThemeMode;
+        _themeStyle = _settings.ThemeStyle;
+        _notificationsEnabled = _settings.NotificationsEnabled;
+        _confirmOnLeave = _settings.ConfirmOnLeave;
+        _minimizeToTrayOnClose = _settings.MinimizeToTrayOnClose;
+        _updateRepo = _settings.UpdateRepo;
+        _isDarkTheme = ResolveEffectiveDarkMode(_themeMode);
 
         ToggleHostCommand = new RelayCommand(ToggleHost);
         RefreshCommand = new RelayCommand(() => _ = RefreshStatusAsync(), () => !IsRefreshing);
         RotatePinCommand = new RelayCommand(() => _engine.RotatePin());
-        ToggleThemeCommand = new RelayCommand(ToggleTheme);
+        ToggleThemeCommand = new RelayCommand(CycleThemeMode);
         CycleThemeStyleCommand = new RelayCommand(CycleThemeStyle);
+        SelectThemeStyleCommand = new RelayCommand<string>(SelectThemeStyleByName);
         OpenPhoneViewerCommand = new RelayCommand(() => _onOpenPhoneViewer?.Invoke());
         DismissNotificationCommand = new RelayCommand(() => HasNotificationBanner = false);
+        OpenUrlCommand = new RelayCommand<string>(OpenExternalUrl);
+        CheckUpdateCommand = new RelayCommand(() => _ = CheckForUpdatesAsync(), () => !IsCheckingUpdate && !IsDownloadingUpdate);
+        ApplyUpdateCommand = new RelayCommand(() => _ = DownloadAndInstallUpdateAsync(), () => IsUpdateAvailable && !IsDownloadingUpdate);
         CopyPinCommand = new RelayCommand(() => _ = CopyTextWithFeedbackAsync(PairingPin, isPin: true));
         CopyFingerprintCommand = new RelayCommand(() => _ = CopyTextWithFeedbackAsync(CertFingerprint, isPin: false));
         CopyFirewallCommand = new RelayCommand(() => _ = CopyFirewallRuleAsync());
@@ -87,7 +117,8 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
         ToggleTroubleshootCommand = new RelayCommand(() => ShowTroubleshootPanel = !ShowTroubleshootPanel);
         SendFileCommand = new RelayCommand(() => _ = SendFileDialogAsync(), () => HasActiveSession);
         BrowseSharedFolderCommand = new RelayCommand(BrowseSharedFolder);
-        DisconnectSessionCommand = new RelayCommand(() => _engine.DisconnectActiveSession(), () => HasActiveSession);
+        OpenReceivedFolderCommand = new RelayCommand(OpenReceivedFolder);
+        DisconnectSessionCommand = new RelayCommand(DisconnectWithLeaveCheck, () => HasActiveSession);
         AcceptRequestCommand = new RelayCommand<string>(id => HandleDecision(id, RequestDecision.Accept));
         RejectRequestCommand = new RelayCommand<string>(id => HandleDecision(id, RequestDecision.Reject));
         RevokeDeviceCommand = new RelayCommand<string>(id =>
@@ -95,7 +126,18 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
             if (!string.IsNullOrWhiteSpace(id)) _engine.RevokePairedDevice(id);
         });
 
+        SystemEvents.UserPreferenceChanged += OnSystemPreferenceChanged;
+        _onThemeChanged?.Invoke(ThemeStyle, IsDarkTheme);
+
         _engine.StateChanged += OnEngineStateChanged;
+        _engine.FileSavedOnPc += (fileName, fullPath) =>
+        {
+            _dispatcher?.BeginInvoke(() =>
+            {
+                RefreshMessage = $"Saved on PC: {fileName}";
+                PublishNotification("File Saved on PC", $"{fileName} saved to {_engine.ReceivedFolderPath}", isError: false);
+            });
+        };
         ApplyEngineState(_engine.GetCurrentState());
 
         // Start listening automatically on launch so opening this single PC file is immediately ready to connect.
@@ -214,7 +256,25 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
         }
     }
 
-    public string ThemeToggleLabel => IsDarkTheme ? "Light" : "Dark";
+    public HostThemeMode ThemeMode
+    {
+        get => _themeMode;
+        private set
+        {
+            if (SetProperty(ref _themeMode, value))
+            {
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ThemeToggleLabel)));
+            }
+        }
+    }
+
+    public string ThemeToggleLabel => ThemeMode switch
+    {
+        HostThemeMode.FollowSystem => IsDarkTheme ? "Follow System (Dark)" : "Follow System (Light)",
+        HostThemeMode.Light => "Mode: Light",
+        HostThemeMode.Dark => "Mode: Dark",
+        _ => "Follow System",
+    };
 
     public HostThemeStyle ThemeStyle
     {
@@ -228,12 +288,105 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
         }
     }
 
-    public string ThemeStyleLabel => $"Theme: {App.GetThemeDisplayName(ThemeStyle)}";
+    public string ThemeStyleLabel => $"Style: {App.GetThemeDisplayName(ThemeStyle)}";
 
     public bool NotificationsEnabled
     {
         get => _notificationsEnabled;
-        set => SetProperty(ref _notificationsEnabled, value);
+        set
+        {
+            if (SetProperty(ref _notificationsEnabled, value))
+            {
+                SaveCurrentSettings();
+            }
+        }
+    }
+
+    public bool ConfirmOnLeave
+    {
+        get => _confirmOnLeave;
+        set
+        {
+            if (SetProperty(ref _confirmOnLeave, value))
+            {
+                SaveCurrentSettings();
+            }
+        }
+    }
+
+    public bool MinimizeToTrayOnClose
+    {
+        get => _minimizeToTrayOnClose;
+        set
+        {
+            if (SetProperty(ref _minimizeToTrayOnClose, value))
+            {
+                SaveCurrentSettings();
+            }
+        }
+    }
+
+    public string AppVersionDisplay => $"v{RemoteUpdateService.GetCurrentVersionString()}";
+
+    public string UpdateRepo
+    {
+        get => _updateRepo;
+        set
+        {
+            if (SetProperty(ref _updateRepo, value))
+            {
+                SaveCurrentSettings();
+            }
+        }
+    }
+
+    public string UpdateStatusMessage
+    {
+        get => _updateStatusMessage;
+        private set => SetProperty(ref _updateStatusMessage, value);
+    }
+
+    public bool IsCheckingUpdate
+    {
+        get => _isCheckingUpdate;
+        private set
+        {
+            if (SetProperty(ref _isCheckingUpdate, value))
+            {
+                CheckUpdateCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public bool IsDownloadingUpdate
+    {
+        get => _isDownloadingUpdate;
+        private set
+        {
+            if (SetProperty(ref _isDownloadingUpdate, value))
+            {
+                CheckUpdateCommand.RaiseCanExecuteChanged();
+                ApplyUpdateCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public bool IsUpdateAvailable
+    {
+        get => _isUpdateAvailable;
+        private set
+        {
+            if (SetProperty(ref _isUpdateAvailable, value))
+            {
+                ApplyUpdateCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public int UpdateProgress
+    {
+        get => _updateProgress;
+        private set => SetProperty(ref _updateProgress, value);
     }
 
     public bool HasNotificationBanner
@@ -377,6 +530,7 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     }
 
     public string SharedFolderPath => _engine.SharedFolderPath;
+    public string ReceivedFolderPath => _engine.ReceivedFolderPath;
 
     public int ConnectedDeviceCount => HasActiveSession ? 1 : 0;
     public int PairedDeviceCount => PairedDevices.Count;
@@ -388,7 +542,7 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     public string InputControlStatus => AllowInputControl ? "Enabled (Win32 SendInput)" : "Paused by host";
     public string ClipboardSyncStatus => AllowClipboardSync ? "Enabled (Text sync)" : "Paused by host";
     public string AudioStreamingStatus => AllowAudioStreaming ? "Enabled (WASAPI Loopback)" : "Paused by host";
-    public string FileTransferStatus => AllowFileTransfer ? "Enabled (Save to phone)" : "Paused by host";
+    public string FileTransferStatus => AllowFileTransfer ? "Enabled (Save on PC & Phone)" : "Paused by host";
     public string AutoApproveStatus => AutoApprovePairedDevices
         ? "Verified phones reconnect directly"
         : "Prompt Accept on every connect";
@@ -401,8 +555,12 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     public RelayCommand RotatePinCommand { get; }
     public RelayCommand ToggleThemeCommand { get; }
     public RelayCommand CycleThemeStyleCommand { get; }
+    public RelayCommand<string> SelectThemeStyleCommand { get; }
     public RelayCommand OpenPhoneViewerCommand { get; }
     public RelayCommand DismissNotificationCommand { get; }
+    public RelayCommand<string> OpenUrlCommand { get; }
+    public RelayCommand CheckUpdateCommand { get; }
+    public RelayCommand ApplyUpdateCommand { get; }
     public RelayCommand CopyPinCommand { get; }
     public RelayCommand CopyFingerprintCommand { get; }
     public RelayCommand CopyFirewallCommand { get; }
@@ -410,6 +568,7 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     public RelayCommand ToggleTroubleshootCommand { get; }
     public RelayCommand SendFileCommand { get; }
     public RelayCommand BrowseSharedFolderCommand { get; }
+    public RelayCommand OpenReceivedFolderCommand { get; }
     public RelayCommand DisconnectSessionCommand { get; }
     public RelayCommand<string> AcceptRequestCommand { get; }
     public RelayCommand<string> RejectRequestCommand { get; }
@@ -447,10 +606,17 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
         }
     }
 
-    private void ToggleTheme()
+    private void CycleThemeMode()
     {
-        IsDarkTheme = !IsDarkTheme;
+        ThemeMode = ThemeMode switch
+        {
+            HostThemeMode.FollowSystem => HostThemeMode.Light,
+            HostThemeMode.Light => HostThemeMode.Dark,
+            _ => HostThemeMode.FollowSystem,
+        };
+        IsDarkTheme = ResolveEffectiveDarkMode(ThemeMode);
         _onThemeChanged?.Invoke(ThemeStyle, IsDarkTheme);
+        SaveCurrentSettings();
     }
 
     private void CycleThemeStyle()
@@ -459,6 +625,143 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
         var next = values[(Array.IndexOf(values, ThemeStyle) + 1) % values.Length];
         ThemeStyle = next;
         _onThemeChanged?.Invoke(ThemeStyle, IsDarkTheme);
+        SaveCurrentSettings();
+    }
+
+    private void SelectThemeStyleByName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || !Enum.TryParse<HostThemeStyle>(name, out var parsed)) return;
+        ThemeStyle = parsed;
+        _onThemeChanged?.Invoke(ThemeStyle, IsDarkTheme);
+        SaveCurrentSettings();
+    }
+
+    private void OnSystemPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
+    {
+        if (ThemeMode != HostThemeMode.FollowSystem) return;
+        _dispatcher?.BeginInvoke(() =>
+        {
+            var nextDark = ResolveEffectiveDarkMode(HostThemeMode.FollowSystem);
+            if (nextDark != IsDarkTheme)
+            {
+                IsDarkTheme = nextDark;
+                _onThemeChanged?.Invoke(ThemeStyle, IsDarkTheme);
+            }
+        });
+    }
+
+    private static bool ResolveEffectiveDarkMode(HostThemeMode mode) => mode switch
+    {
+        HostThemeMode.Light => false,
+        HostThemeMode.Dark => true,
+        _ => WindowsSettingsStore.IsWindowsSystemDark(),
+    };
+
+    private void SaveCurrentSettings()
+    {
+        _settings.ThemeMode = ThemeMode;
+        _settings.ThemeStyle = ThemeStyle;
+        _settings.NotificationsEnabled = NotificationsEnabled;
+        _settings.ConfirmOnLeave = ConfirmOnLeave;
+        _settings.MinimizeToTrayOnClose = MinimizeToTrayOnClose;
+        _settings.UpdateRepo = string.IsNullOrWhiteSpace(UpdateRepo) ? RemoteUpdateService.DefaultRepo : UpdateRepo.Trim();
+        _settingsStore.Save(_settings);
+    }
+
+    private void DisconnectWithLeaveCheck()
+    {
+        if (!HasActiveSession) return;
+        if (ConfirmOnLeave)
+        {
+            var choice = System.Windows.MessageBox.Show(
+                $"A remote session is active ({ActiveSessionSummary}).\n\nLeave & disconnect now, or Stay connected?",
+                "Leave or Stay — PC Connect",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question,
+                MessageBoxResult.No);
+            if (choice != MessageBoxResult.Yes) return;
+        }
+        _engine.DisconnectActiveSession();
+    }
+
+    private static void OpenExternalUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return;
+        try
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        }
+        catch
+        {
+        }
+    }
+
+    private async Task CheckForUpdatesAsync()
+    {
+        if (IsCheckingUpdate) return;
+        IsCheckingUpdate = true;
+        UpdateStatusMessage = "Checking GitHub Releases…";
+        try
+        {
+            var (available, release, msg) = await _updater.CheckForUpdateAsync(UpdateRepo);
+            _pendingRelease = release;
+            IsUpdateAvailable = available;
+            UpdateStatusMessage = msg;
+            if (available)
+            {
+                PublishNotification("Update Available", msg, isError: false);
+            }
+        }
+        finally
+        {
+            IsCheckingUpdate = false;
+        }
+    }
+
+    private async Task DownloadAndInstallUpdateAsync()
+    {
+        var release = _pendingRelease;
+        if (release is null || IsDownloadingUpdate) return;
+
+        if (string.IsNullOrWhiteSpace(release.WindowsExeAssetUrl))
+        {
+            UpdateStatusMessage = "Release has no .exe asset — opening GitHub Releases page.";
+            OpenExternalUrl(release.HtmlUrl);
+            return;
+        }
+
+        IsDownloadingUpdate = true;
+        UpdateProgress = 0;
+        UpdateStatusMessage = $"Downloading {release.TagName}…";
+        try
+        {
+            var (ok, msg) = await _updater.DownloadAndApplyExeUpdateAsync(
+                release,
+                pct => _dispatcher?.BeginInvoke(() =>
+                {
+                    UpdateProgress = pct;
+                    UpdateStatusMessage = $"Downloading {release.TagName}… {pct}%";
+                }));
+            UpdateStatusMessage = msg;
+            if (ok)
+            {
+                _onShutdownRequested?.Invoke();
+            }
+            else
+            {
+                OpenExternalUrl(release.HtmlUrl);
+            }
+        }
+        finally
+        {
+            IsDownloadingUpdate = false;
+        }
+    }
+
+    public void Cleanup()
+    {
+        SystemEvents.UserPreferenceChanged -= OnSystemPreferenceChanged;
+        SaveCurrentSettings();
     }
 
     private void PublishNotification(string title, string body, bool isError)
@@ -498,7 +801,25 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
         {
             _engine.SharedFolderPath = dialog.FolderName;
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(SharedFolderPath)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ReceivedFolderPath)));
             RefreshMessage = $"Shared folder set to {dialog.FolderName}";
+        }
+    }
+
+    private void OpenReceivedFolder()
+    {
+        try
+        {
+            var dir = _engine.ReceivedFolderPath;
+            System.IO.Directory.CreateDirectory(dir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", dir)
+            {
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            RefreshMessage = $"Could not open folder: {ex.Message}";
         }
     }
 

@@ -66,6 +66,17 @@ class PhoneControlAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun performLongPress(nx: Double, ny: Double, durationMs: Long = 650L) {
+        mainHandler.post {
+            val (width, height) = realDisplaySize()
+            val x = (nx.coerceIn(0.0, 1.0) * (width - 1)).toFloat().coerceAtLeast(1f)
+            val y = (ny.coerceIn(0.0, 1.0) * (height - 1)).toFloat().coerceAtLeast(1f)
+            val path = Path().apply { moveTo(x, y) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(450L, 1800L))
+            dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        }
+    }
+
     fun performSwipe(x1n: Double, y1n: Double, x2n: Double, y2n: Double, durationMs: Long = 240L) {
         mainHandler.post {
             val (width, height) = realDisplaySize()
@@ -156,6 +167,23 @@ class PhoneControlAccessibilityService : AccessibilityService() {
                     }
                 }
                 "paste" -> focused?.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                "copy" -> focused?.performAction(AccessibilityNodeInfo.ACTION_COPY)
+                "cut" -> focused?.performAction(AccessibilityNodeInfo.ACTION_CUT)
+                "delete" -> {
+                    if (focused != null) {
+                        val current = focused.text?.toString().orEmpty()
+                        if (current.isNotEmpty()) {
+                            val args = Bundle().apply {
+                                putCharSequence(
+                                    AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                                    current.dropLast(1),
+                                )
+                            }
+                            focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                        }
+                    }
+                }
+                "tab" -> focused?.focusSearch(android.view.View.FOCUS_FORWARD)?.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                 "select_all" -> {
                     if (focused != null) {
                         val len = focused.text?.length ?: 0

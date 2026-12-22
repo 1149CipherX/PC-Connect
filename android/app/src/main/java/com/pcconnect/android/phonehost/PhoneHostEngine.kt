@@ -3,11 +3,18 @@ package com.pcconnect.android.phonehost
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioManager
+import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.view.KeyEvent
+import com.pcconnect.android.data.AndroidPhoneFileStore
 import com.pcconnect.android.network.ProtocolCodec
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -22,6 +29,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -31,8 +41,12 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 data class VerifiedWindowsViewer(
@@ -68,10 +82,28 @@ data class PhoneHostSnapshot(
     val jpegQuality: Int = 62,
     val targetFps: Int = 12,
     val isVideoPausedByViewer: Boolean = false,
+    val audioStreamingEnabled: Boolean = false,
+    val sharedFilesCount: Int = 0,
+    val lastFileMessage: String? = null,
     val autoApproveVerifiedViewers: Boolean = true,
     val verifiedViewers: List<VerifiedWindowsViewer> = emptyList(),
     val statusMessage: String = "Off · Tap Share Phone to PC to mirror & control on Windows",
     val pendingRequest: PendingPhoneViewerRequest? = null,
+)
+
+private data class SharedPhoneFileEntry(
+    val name: String,
+    val sizeBytes: Long,
+    val uri: Uri? = null,
+    val file: File? = null,
+)
+
+private data class IncomingPhoneRx(
+    val fileId: String,
+    val fileName: String,
+    val totalBytes: Long,
+    val tempFile: File,
+    val stream: FileOutputStream,
 )
 
 private data class StoredViewerToken(
@@ -110,6 +142,8 @@ object PhoneHostEngine {
     val snapshot: StateFlow<PhoneHostSnapshot> = _snapshot.asStateFlow()
 
     private val verifiedStore = mutableMapOf<String, StoredViewerToken>()
+    private val sharedUris = mutableMapOf<String, SharedPhoneFileEntry>()
+    private val incomingRx = ConcurrentHashMap<String, IncomingPhoneRx>()
     private val writeLock = Any()
     private val frameExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -273,6 +307,78 @@ object PhoneHostEngine {
             } catch (_: Exception) {
                 closeActiveViewer("Windows viewer disconnected")
             }
+        }
+    }
+
+    fun submitAudioChunk(sampleRate: Int, channels: Int, pcmBytes: ByteArray) {
+        val out = activeOut ?: return
+        val snap = _snapshot.value
+        if (!snap.isHosting || !snap.isViewerConnected || !snap.audioStreamingEnabled || pcmBytes.isEmpty()) {
+            return
+        }
+        val payload = ByteBuffer.allocate(8 + pcmBytes.size).order(ByteOrder.BIG_ENDIAN).apply {
+            putInt(sampleRate)
+            putShort(channels.toShort())
+            putShort(16.toShort())
+            put(pcmBytes)
+        }.array()
+
+        frameExecutor.execute {
+            if (!_snapshot.value.isViewerConnected || activeOut !== out) return@execute
+            try {
+                synchronized(writeLock) {
+                    ProtocolCodec.writeTaggedBinaryFrame(out, ProtocolCodec.FRAME_AUDIO_PCM16, payload)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun addSharedFilesFromPicker(context: Context, uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val resolver = context.contentResolver
+        synchronized(sharedUris) {
+            uris.forEach { uri ->
+                runCatching {
+                    resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                var name = uri.lastPathSegment?.substringAfterLast('/') ?: "shared_file"
+                var size = 0L
+                runCatching {
+                    resolver.query(uri, null, null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (nameIdx >= 0) cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { name = it }
+                            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+                        }
+                    }
+                }
+                val safeName = AndroidPhoneFileStore.sanitizeFileName(name)
+                sharedUris[safeName] = SharedPhoneFileEntry(name = safeName, sizeBytes = size, uri = uri)
+            }
+            _snapshot.value = _snapshot.value.copy(
+                sharedFilesCount = sharedUris.size,
+                lastFileMessage = "${sharedUris.size} phone file(s) ready for Windows download.",
+            )
+        }
+        val out = activeOut
+        if (out != null && _snapshot.value.isViewerConnected) {
+            scope?.launch(Dispatchers.IO) { sendPhoneFileList(out) }
+        }
+    }
+
+    fun clearSharedFilesFromPicker() {
+        synchronized(sharedUris) {
+            sharedUris.clear()
+        }
+        _snapshot.value = _snapshot.value.copy(
+            sharedFilesCount = 0,
+            lastFileMessage = "Cleared picked shared phone files.",
+        )
+        val out = activeOut
+        if (out != null && _snapshot.value.isViewerConnected) {
+            scope?.launch(Dispatchers.IO) { sendPhoneFileList(out) }
         }
     }
 
@@ -462,9 +568,21 @@ object PhoneHostEngine {
             socket.soTimeout = 0
             while (_snapshot.value.isHosting && !socket.isClosed) {
                 val packet = ProtocolCodec.readMediaFrame(input) ?: break
-                if (packet is ProtocolCodec.MediaPacket.ControlJson) {
-                    val keepAlive = handleControlFromWindows(packet.json, output)
-                    if (!keepAlive) break
+                when (packet) {
+                    is ProtocolCodec.MediaPacket.ControlJson -> {
+                        val keepAlive = handleControlFromWindows(packet.json, output)
+                        if (!keepAlive) break
+                    }
+                    is ProtocolCodec.MediaPacket.FileChunk -> {
+                        val rx = incomingRx[packet.fileId]
+                        if (rx != null) {
+                            rx.stream.write(packet.data)
+                        }
+                    }
+                    is ProtocolCodec.MediaPacket.FileComplete -> {
+                        finalizeIncomingFileFromWindows(packet.fileId, packet.sha256Hex, output)
+                    }
+                    else -> Unit
                 }
             }
         } catch (_: Exception) {
@@ -496,11 +614,26 @@ object PhoneHostEngine {
         runCatching {
             when (type) {
                 "PHONE_PING" -> {
+                    val (battPct, charging) = readBatteryStatus(ctx)
                     sendControlJson(output, JSONObject().apply {
                         put("type", "PHONE_PONG")
                         put("ts", json.optLong("ts", 0L))
                         put("accessibilityReady", access != null)
+                        put("batteryPct", battPct)
+                        put("isCharging", charging)
+                        put("audioStreaming", _snapshot.value.audioStreamingEnabled)
                     })
+                }
+                "PHONE_LONG_PRESS" -> {
+                    if (access == null) {
+                        notifyMissingAccessibility()
+                    } else {
+                        access.performLongPress(
+                            json.optDouble("x", 0.5),
+                            json.optDouble("y", 0.5),
+                            json.optLong("durationMs", 650L),
+                        )
+                    }
                 }
                 "PHONE_TAP" -> {
                     if (access == null) {
@@ -579,6 +712,26 @@ object PhoneHostEngine {
                         setClipboardOnMain(ctx, text)
                     }
                 }
+                "PHONE_CLIPBOARD_PULL" -> {
+                    if (ctx != null) {
+                        mainHandler.post {
+                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val clip = cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                                ?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
+                            if (clip.isNotEmpty()) {
+                                sendClipboardToWindows(clip)
+                            }
+                        }
+                    }
+                }
+                "PHONE_FILE_LIST_REQUEST" -> sendPhoneFileList(output)
+                "PHONE_FILE_PULL_REQUEST" -> {
+                    val reqName = json.optString("fileName")
+                    scope?.launch(Dispatchers.IO) {
+                        sendPhoneFileToWindows(reqName, output)
+                    }
+                }
+                "PHONE_FILE_PUSH_OFFER" -> startIncomingFileFromWindows(json, output)
                 "PHONE_VOLUME" -> {
                     if (ctx != null) {
                         val dir = when (json.optString("direction")) {
@@ -596,6 +749,7 @@ object PhoneHostEngine {
                         jpegQuality = json.optInt("jpegQuality", 62).coerceIn(30, 85),
                         targetFps = json.optInt("targetFps", 12).coerceIn(2, 20),
                         isVideoPausedByViewer = !json.optBoolean("screenEnabled", true),
+                        audioStreamingEnabled = json.optBoolean("audioEnabled", _snapshot.value.audioStreamingEnabled),
                     )
                 }
                 "DISCONNECT" -> return false
@@ -617,6 +771,11 @@ object PhoneHostEngine {
         try { activeClientSocket?.close() } catch (_: Exception) { }
         activeClientSocket = null
         activeOut = null
+        incomingRx.values.forEach { rx ->
+            try { rx.stream.close() } catch (_: Exception) { }
+            rx.tempFile.delete()
+        }
+        incomingRx.clear()
         _snapshot.value = _snapshot.value.copy(
             isViewerConnected = false,
             activeViewerId = null,
@@ -719,6 +878,198 @@ object PhoneHostEngine {
             )
         }
         prefs.edit().putString(KEY_VERIFIED_VIEWERS, arr.toString()).apply()
+    }
+
+    private fun readBatteryStatus(ctx: Context?): Pair<Int, Boolean> {
+        if (ctx == null) return -1 to false
+        return runCatching {
+            val intent = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+            val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val pct = if (level >= 0 && scale > 0) ((level * 100f) / scale).toInt().coerceIn(0, 100) else -1
+            val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+            pct to charging
+        }.getOrDefault(-1 to false)
+    }
+
+    private fun buildAvailablePhoneFiles(): List<SharedPhoneFileEntry> {
+        val list = linkedMapOf<String, SharedPhoneFileEntry>()
+        synchronized(sharedUris) {
+            sharedUris.values.forEach { list[it.name] = it }
+        }
+        @Suppress("DEPRECATION")
+        val dlDirs = listOfNotNull(
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "PC Connect"),
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+        )
+        dlDirs.forEach { dir ->
+            runCatching {
+                if (dir.exists() && dir.isDirectory) {
+                    dir.listFiles()
+                        ?.filter { it.isFile && it.canRead() && it.length() in 1L..(150L * 1024L * 1024L) }
+                        ?.sortedByDescending { it.lastModified() }
+                        ?.take(25)
+                        ?.forEach { file ->
+                            if (!list.containsKey(file.name)) {
+                                list[file.name] = SharedPhoneFileEntry(name = file.name, sizeBytes = file.length(), file = file)
+                            }
+                        }
+                }
+            }
+        }
+        return list.values.take(40)
+    }
+
+    private fun sendPhoneFileList(output: OutputStream) {
+        val entries = buildAvailablePhoneFiles()
+        val arr = JSONArray()
+        entries.forEach { item ->
+            arr.put(
+                JSONObject()
+                    .put("name", item.name)
+                    .put("sizeBytes", item.sizeBytes),
+            )
+        }
+        sendControlJson(
+            output,
+            JSONObject()
+                .put("type", "PHONE_FILE_LIST_RESPONSE")
+                .put("files", arr),
+        )
+    }
+
+    private fun sendPhoneFileToWindows(fileName: String, output: OutputStream) {
+        val match = buildAvailablePhoneFiles().firstOrNull { it.name == fileName }
+        val ctx = appContext
+        if (match == null || ctx == null) {
+            sendControlJson(
+                output,
+                JSONObject()
+                    .put("type", "PHONE_FILE_ERROR")
+                    .put("reason", "File '$fileName' is not readable on phone. Pick it via Share Files to PC first."),
+            )
+            return
+        }
+
+        val fileId = UUID.randomUUID().toString().replace("-", "")
+        try {
+            val rawStream = when {
+                match.file != null -> FileInputStream(match.file)
+                match.uri != null -> ctx.contentResolver.openInputStream(match.uri)
+                else -> null
+            } ?: throw IllegalStateException("Cannot open file stream.")
+
+            rawStream.use { input ->
+                val actualSize = match.file?.length() ?: match.sizeBytes
+                sendControlJson(
+                    output,
+                    JSONObject()
+                        .put("type", "PHONE_FILE_OFFER")
+                        .put("fileId", fileId)
+                        .put("fileName", match.name)
+                        .put("fileSize", actualSize),
+                )
+
+                val digest = MessageDigest.getInstance("SHA-256")
+                val buf = ByteArray(64 * 1024)
+                var offset = 0L
+                while (_snapshot.value.isHosting && _snapshot.value.isViewerConnected && activeOut === output) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    digest.update(buf, 0, read)
+                    val chunkPayload = ProtocolCodec.buildFileChunkPayload(fileId, offset, buf, read)
+                    synchronized(writeLock) {
+                        ProtocolCodec.writeTaggedBinaryFrame(output, ProtocolCodec.FRAME_FILE_CHUNK, chunkPayload)
+                    }
+                    offset += read
+                }
+
+                val shaHex = digest.digest().joinToString("") { "%02X".format(it) }
+                val donePayload = ProtocolCodec.buildFileCompletePayload(fileId, shaHex)
+                synchronized(writeLock) {
+                    ProtocolCodec.writeTaggedBinaryFrame(output, ProtocolCodec.FRAME_FILE_COMPLETE, donePayload)
+                }
+                _snapshot.value = _snapshot.value.copy(
+                    lastFileMessage = "Sent ${match.name} to Windows PC.",
+                )
+            }
+        } catch (ex: Exception) {
+            sendControlJson(
+                output,
+                JSONObject()
+                    .put("type", "PHONE_FILE_ERROR")
+                    .put("reason", "Could not send $fileName: ${ex.message}"),
+            )
+        }
+    }
+
+    private fun startIncomingFileFromWindows(json: JSONObject, output: OutputStream) {
+        val ctx = appContext ?: return
+        val fileId = json.optString("fileId").trim()
+        val fileName = AndroidPhoneFileStore.sanitizeFileName(json.optString("fileName"))
+        val totalBytes = json.optLong("fileSize", 0L)
+        if (fileId.isBlank() || totalBytes <= 0L || totalBytes > 150L * 1024L * 1024L) {
+            sendControlJson(
+                output,
+                JSONObject()
+                    .put("type", "PHONE_FILE_ERROR")
+                    .put("reason", "Invalid file offer from Windows PC."),
+            )
+            return
+        }
+        val store = AndroidPhoneFileStore(ctx)
+        val tempFile = store.tempCacheFile(fileId)
+        if (tempFile.exists()) tempFile.delete()
+        incomingRx[fileId] = IncomingPhoneRx(
+            fileId = fileId,
+            fileName = fileName,
+            totalBytes = totalBytes,
+            tempFile = tempFile,
+            stream = FileOutputStream(tempFile),
+        )
+    }
+
+    private fun finalizeIncomingFileFromWindows(fileId: String, expectedSha: String, output: OutputStream) {
+        val rx = incomingRx.remove(fileId) ?: return
+        val ctx = appContext
+        try {
+            rx.stream.flush()
+            rx.stream.close()
+            val actualSha = AndroidPhoneFileStore.sha256Hex(rx.tempFile)
+            if (!actualSha.equals(expectedSha, ignoreCase = true) || ctx == null) {
+                rx.tempFile.delete()
+                sendControlJson(
+                    output,
+                    JSONObject()
+                        .put("type", "PHONE_FILE_ERROR")
+                        .put("reason", "Checksum mismatch saving ${rx.fileName} on phone."),
+                )
+                return
+            }
+            val saved = AndroidPhoneFileStore(ctx).commitToDownloads(rx.tempFile, rx.fileName)
+            _snapshot.value = _snapshot.value.copy(
+                lastFileMessage = "Saved on phone: ${saved.name} (${saved.locationLabel})",
+            )
+            sendControlJson(
+                output,
+                JSONObject()
+                    .put("type", "PHONE_FILE_PUSH_ACK")
+                    .put("accepted", true)
+                    .put("fileId", fileId)
+                    .put("fileName", saved.name)
+                    .put("location", saved.locationLabel),
+            )
+        } catch (ex: Exception) {
+            try { rx.stream.close() } catch (_: Exception) { }
+            rx.tempFile.delete()
+            sendControlJson(
+                output,
+                JSONObject()
+                    .put("type", "PHONE_FILE_ERROR")
+                    .put("reason", "Could not save ${rx.fileName} on phone: ${ex.message}"),
+            )
+        }
     }
 
     private fun resolveLocalIpv4(): String {

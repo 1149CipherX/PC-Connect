@@ -3,6 +3,13 @@ using System.Windows.Media;
 
 namespace PcConnect.WindowsHost;
 
+public enum HostThemeMode
+{
+    FollowSystem,
+    Light,
+    Dark,
+}
+
 public enum HostThemeStyle
 {
     NeonTech,

@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
@@ -163,6 +164,8 @@ import com.pcconnect.android.ui.NotificationCenterDialog
 import com.pcconnect.android.ui.PcConnectPalette
 import com.pcconnect.android.ui.PhoneOnWindowsCard
 import com.pcconnect.android.ui.StepListVisualCard
+import com.pcconnect.android.update.RemoteReleaseInfo
+import com.pcconnect.android.update.RemoteUpdater
 import com.pcconnect.android.ui.ThemeCatalog
 import com.pcconnect.android.ui.ThemeStudioCard
 import kotlinx.coroutines.launch
@@ -223,6 +226,7 @@ private fun PCConnectApp(viewModel: MainViewModel) {
     var editingHostId by rememberSaveable { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
+    val appContext = LocalContext.current
 
     val isLandscapeActive = state.section == AppSection.SESSION &&
         state.isLandscapeSession &&
@@ -250,11 +254,19 @@ private fun PCConnectApp(viewModel: MainViewModel) {
         }
     }
 
-    BackHandler(enabled = isLandscapeActive || state.isFullscreenSession) {
+    BackHandler(
+        enabled = isLandscapeActive ||
+            state.isFullscreenSession ||
+            (state.section == AppSection.SESSION &&
+                session.state != ConnectionState.DISCONNECTED &&
+                state.confirmOnLeave),
+    ) {
         if (isLandscapeActive) {
             viewModel.exitLandscapeSession()
-        } else {
+        } else if (state.isFullscreenSession) {
             viewModel.toggleFullscreenSession()
+        } else {
+            viewModel.requestLeaveSession("Leave your active PC connection?")
         }
     }
 
@@ -402,7 +414,7 @@ private fun PCConnectApp(viewModel: MainViewModel) {
                     onSelectHost = viewModel::selectHostForSession,
                     onConnect = viewModel::connectHost,
                     onPair = viewModel::openPairing,
-                    onDisconnect = viewModel::disconnectSession,
+                    onDisconnect = { viewModel.requestLeaveSession("Leave your active PC connection?") },
                     onToggleTouchpad = viewModel::toggleTouchpadMode,
                     onToggleFullscreen = viewModel::toggleFullscreenSession,
                     onToggleLandscape = viewModel::toggleLandscapeSession,
@@ -414,6 +426,7 @@ private fun PCConnectApp(viewModel: MainViewModel) {
                     onSelectStreamQuality = viewModel::setStreamQuality,
                     onRefreshFiles = viewModel::refreshSharedFiles,
                     onDownloadFile = viewModel::downloadSharedFile,
+                    onSendFileToPc = { uri -> viewModel.sendFileToPc(uri, appContext.contentResolver) },
                     onSendMouse = viewModel::sendMouse,
                     onSendKey = viewModel::sendKey,
                     onSendText = viewModel::sendUnicodeText,
@@ -471,8 +484,15 @@ private fun PCConnectApp(viewModel: MainViewModel) {
                     streamQuality = state.streamQuality,
                     session = session,
                     keepScreenAwake = state.keepScreenAwake,
+                    confirmOnLeave = state.confirmOnLeave,
                     experimentalLandscape = state.experimentalLandscapeEnabled,
                     experimentalDirectTouchZoom = state.experimentalDirectTouchZoom,
+                    updateRepo = state.updateRepo,
+                    isCheckingUpdate = state.isCheckingUpdate,
+                    isDownloadingUpdate = state.isDownloadingUpdate,
+                    updateProgress = state.updateProgress,
+                    updateStatusMessage = state.updateStatusMessage,
+                    availableRelease = state.availableRelease,
                     palette = palette,
                     scrollState = settingsScroll,
                     modifier = Modifier.padding(innerPadding),
@@ -482,6 +502,7 @@ private fun PCConnectApp(viewModel: MainViewModel) {
                     onOpenNotificationCenter = viewModel::openNotificationCenter,
                     onToggleCompactLayout = viewModel::setCompactLayout,
                     onToggleAutoOpenSession = viewModel::setAutoOpenSession,
+                    onToggleConfirmOnLeave = viewModel::setConfirmOnLeave,
                     onSelectStreamQuality = viewModel::setStreamQuality,
                     onToggleScreenSharePaused = viewModel::toggleScreenSharePaused,
                     onToggleBatterySaver = viewModel::toggleBatterySaverMode,
@@ -490,6 +511,9 @@ private fun PCConnectApp(viewModel: MainViewModel) {
                     onToggleKeepAwake = viewModel::toggleKeepScreenAwake,
                     onToggleExperimentalLandscape = viewModel::setExperimentalLandscapeEnabled,
                     onToggleExperimentalDirectTouchZoom = viewModel::setExperimentalDirectTouchZoom,
+                    onUpdateRepoChange = viewModel::setUpdateRepo,
+                    onCheckUpdates = viewModel::checkForUpdates,
+                    onDownloadAndInstallUpdate = { viewModel.downloadAndInstallUpdate(appContext) },
                     onOpenWalkthrough = viewModel::openWalkthrough,
                 )
             }
@@ -581,6 +605,16 @@ private fun PCConnectApp(viewModel: MainViewModel) {
                         viewModel.openTroubleshoot(topic)
                     },
                     onDismiss = viewModel::dismissNotificationCenter,
+                )
+            }
+
+            if (state.showLeaveSessionDialog) {
+                LeaveOrStayDialog(
+                    title = state.pendingLeaveLabel ?: "Leave active PC connection?",
+                    hostName = session.hostName ?: "PC Host",
+                    palette = palette,
+                    onStay = viewModel::stayInSession,
+                    onLeave = viewModel::confirmLeaveSession,
                 )
             }
         }
@@ -769,7 +803,7 @@ private fun AppBrandHeader(
                     ) {
                         Crossfade(targetState = themeMode, animationSpec = tween(220), label = "themeTag") { mode ->
                             val label = when (mode) {
-                                ThemeMode.SYSTEM -> "Auto"
+                                ThemeMode.SYSTEM -> "Follow"
                                 ThemeMode.LIGHT -> "Light"
                                 ThemeMode.DARK -> "Dark"
                             }
@@ -1398,6 +1432,7 @@ private fun SessionScreen(
     onSelectStreamQuality: (StreamQualityPreset) -> Unit,
     onRefreshFiles: () -> Unit,
     onDownloadFile: (String) -> Unit,
+    onSendFileToPc: (Uri) -> Unit,
     onSendMouse: (String, Double?, Double?, Int, Int) -> Unit,
     onSendKey: (Int, Boolean, Boolean, Boolean, Boolean) -> Unit,
     onSendText: (String) -> Unit,
@@ -1804,7 +1839,7 @@ private fun SessionScreen(
                     showFilesPanel = !showFilesPanel
                     if (showFilesPanel && isConnected) onRefreshFiles()
                 },
-                label = { Text("Save from PC", maxLines = 1) },
+                label = { Text("Files ⇄ PC", maxLines = 1) },
             )
             FilterChip(
                 selected = showKeyboardPanel,
@@ -1913,6 +1948,7 @@ private fun SessionScreen(
                     palette = palette,
                     onRefresh = onRefreshFiles,
                     onDownloadFile = onDownloadFile,
+                    onSendFileToPc = onSendFileToPc,
                 )
             }
         }
@@ -1976,7 +2012,15 @@ private fun SaveFromPcCard(
     palette: PcConnectPalette,
     onRefresh: () -> Unit,
     onDownloadFile: (String) -> Unit,
+    onSendFileToPc: (Uri) -> Unit,
 ) {
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            onSendFileToPc(uri)
+        }
+    }
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
@@ -1991,16 +2035,16 @@ private fun SaveFromPcCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Save files from PC",
+                        text = "Files · Save on PC or Phone",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         color = palette.ink,
                     )
                     Text(
                         text = if (session.sharedFolderName.isNotBlank()) {
-                            "PC folder: ${session.sharedFolderName} → Downloads/PC Connect"
+                            "PC folder: ${session.sharedFolderName} ⇄ Downloads/PC Connect"
                         } else {
-                            "Receive files sent from Windows or browse the PC shared folder."
+                            "Send phone files to save on Windows PC or save PC shared files here."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.muted,
@@ -2010,6 +2054,21 @@ private fun SaveFromPcCard(
                     OutlinedButton(onClick = onRefresh, shape = RoundedCornerShape(10.dp)) {
                         Text("Refresh", maxLines = 1, softWrap = false)
                     }
+                }
+            }
+
+            if (isConnected && session.capabilities.fileTransferAllowed) {
+                Button(
+                    onClick = { filePickerLauncher.launch(arrayOf("*/*")) },
+                    enabled = session.activeTransfer == null,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "Send File to Save on PC",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
 
@@ -2027,7 +2086,7 @@ private fun SaveFromPcCard(
                 ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = "Saving ${transfer.fileName} (${formatBytes(transfer.receivedBytes)} / ${formatBytes(transfer.totalBytes)})",
+                            text = "${if (transfer.isUpload) "Saving on PC" else "Saving on Phone"}: ${transfer.fileName} (${formatBytes(transfer.receivedBytes)} / ${formatBytes(transfer.totalBytes)})",
                             style = MaterialTheme.typography.labelSmall.merge(
                                 TextStyle(fontFeatureSettings = "tnum"),
                             ),
@@ -2099,6 +2158,27 @@ private fun SaveFromPcCard(
                             }
                         }
                     }
+                }
+            }
+
+            if (session.savedOnPcFiles.isNotEmpty()) {
+                HorizontalDivider(color = palette.border.copy(alpha = 0.5f))
+                Text(
+                    text = "Saved on Windows PC",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.ink,
+                )
+                session.savedOnPcFiles.take(6).forEach { saved ->
+                    Text(
+                        text = "• ${saved.name} (${formatBytes(saved.sizeBytes)}) — ${saved.locationLabel}",
+                        style = MaterialTheme.typography.labelSmall.merge(
+                            TextStyle(fontFeatureSettings = "tnum"),
+                        ),
+                        color = palette.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
 
@@ -2447,8 +2527,15 @@ private fun SettingsScreen(
     streamQuality: StreamQualityPreset,
     session: LiveSessionSnapshot,
     keepScreenAwake: Boolean,
+    confirmOnLeave: Boolean,
     experimentalLandscape: Boolean,
     experimentalDirectTouchZoom: Boolean,
+    updateRepo: String,
+    isCheckingUpdate: Boolean,
+    isDownloadingUpdate: Boolean,
+    updateProgress: Int,
+    updateStatusMessage: String,
+    availableRelease: RemoteReleaseInfo?,
     palette: PcConnectPalette,
     scrollState: ScrollState,
     modifier: Modifier = Modifier,
@@ -2458,6 +2545,7 @@ private fun SettingsScreen(
     onOpenNotificationCenter: () -> Unit,
     onToggleCompactLayout: (Boolean) -> Unit,
     onToggleAutoOpenSession: (Boolean) -> Unit,
+    onToggleConfirmOnLeave: (Boolean) -> Unit,
     onSelectStreamQuality: (StreamQualityPreset) -> Unit,
     onToggleScreenSharePaused: () -> Unit,
     onToggleBatterySaver: () -> Unit,
@@ -2466,6 +2554,9 @@ private fun SettingsScreen(
     onToggleKeepAwake: () -> Unit,
     onToggleExperimentalLandscape: (Boolean) -> Unit,
     onToggleExperimentalDirectTouchZoom: (Boolean) -> Unit,
+    onUpdateRepoChange: (String) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onDownloadAndInstallUpdate: () -> Unit,
     onOpenWalkthrough: () -> Unit,
 ) {
     Column(
@@ -2551,6 +2642,14 @@ private fun SettingsScreen(
                     checked = compactLayout,
                     palette = palette,
                     onCheckedChange = onToggleCompactLayout,
+                )
+                HorizontalDivider(color = palette.border.copy(alpha = 0.5f))
+                SettingToggleRow(
+                    title = "Confirm before leaving session (Leave / Stay)",
+                    subtitle = "Asks Leave or Stay when tapping Disconnect or Back during an active PC connection.",
+                    checked = confirmOnLeave,
+                    palette = palette,
+                    onCheckedChange = onToggleConfirmOnLeave,
                 )
             }
         }
@@ -2713,6 +2812,161 @@ private fun SettingsScreen(
 
         Spacer(Modifier.height(12.dp))
 
+        // Remote Self-Update + GitHub / Support / Companion Projects
+        val context = LocalContext.current
+        fun openExternalUrl(url: String) {
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            }
+        }
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = palette.surface),
+            border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.45f)),
+        ) {
+            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "Remote updates & links",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.ink,
+                        )
+                        Text(
+                            text = "In-app GitHub Releases updater & official Sami (1149CipherX) links",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.muted,
+                        )
+                    }
+                    Surface(
+                        color = palette.badgeBg,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, palette.border.copy(alpha = 0.7f)),
+                    ) {
+                        Text(
+                            text = "v${RemoteUpdater.APP_VERSION}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.badgeText,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = updateRepo,
+                    onValueChange = onUpdateRepoChange,
+                    label = { Text("GitHub releases repo (owner/repo)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = onCheckUpdates,
+                        enabled = !isCheckingUpdate && !isDownloadingUpdate,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text(
+                            text = if (isCheckingUpdate) "Checking..." else "Check Updates",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    if (availableRelease?.isNewer == true && !availableRelease.downloadUrl.isNullOrBlank()) {
+                        Button(
+                            onClick = onDownloadAndInstallUpdate,
+                            enabled = !isDownloadingUpdate,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.onlineText,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Text(
+                                text = if (isDownloadingUpdate) "$updateProgress%" else "Install v${availableRelease.version}",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+
+                if (isDownloadingUpdate) {
+                    LinearProgressIndicator(
+                        progress = { (updateProgress.coerceIn(0, 100) / 100f) },
+                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp)),
+                    )
+                }
+
+                Text(
+                    text = updateStatusMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.muted,
+                )
+
+                HorizontalDivider(color = palette.border.copy(alpha = 0.5f))
+
+                Text(
+                    text = "Sami (1149CipherX) · GitHub, Support & Other Projects",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.ink,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { openExternalUrl(RemoteUpdater.URL_GITHUB_PROFILE) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("GitHub Profile", maxLines = 1, softWrap = false)
+                    }
+                    Button(
+                        onClick = { openExternalUrl(RemoteUpdater.URL_SUPPORT) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("Support", maxLines = 1, softWrap = false)
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { openExternalUrl(RemoteUpdater.URL_PROJECT_NOVA) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("NOVA Super-App", maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        onClick = { openExternalUrl(RemoteUpdater.URL_PROJECT_MINI) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("Mini Projects", maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
@@ -2757,12 +3011,55 @@ private fun SettingsScreen(
             palette = palette,
         )
         Spacer(Modifier.height(12.dp))
-        InfoCard(
-            title = "Saved endpoints",
-            body = "$hostCount saved PC${if (hostCount == 1) "" else "s"} ($pairedCount paired).",
-            palette = palette,
-        )
-    }
+            InfoCard(
+                title = "Saved endpoints",
+                body = "$hostCount saved PC${if (hostCount == 1) "" else "s"} ($pairedCount paired).",
+                palette = palette,
+            )
+        }
+}
+
+@Composable
+private fun LeaveOrStayDialog(
+    title: String,
+    hostName: String,
+    palette: PcConnectPalette,
+    onStay: () -> Unit,
+    onLeave: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onStay,
+        containerColor = palette.surface,
+        titleContentColor = palette.ink,
+        textContentColor = palette.muted,
+        title = {
+            Text(
+                text = title,
+                fontWeight = FontWeight.Bold,
+            )
+        },
+        text = {
+            Text(
+                text = "You are currently connected to $hostName. Choose Stay to keep your session running, or Leave to disconnect cleanly.",
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onLeave,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.dangerText,
+                    contentColor = Color.White,
+                ),
+            ) {
+                Text("Leave")
+            }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onStay) {
+                Text("Stay")
+            }
+        },
+    )
 }
 
 @Composable

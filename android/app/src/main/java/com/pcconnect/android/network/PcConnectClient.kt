@@ -1,12 +1,15 @@
 package com.pcconnect.android.network
 
 import android.bluetooth.BluetoothSocket
+import android.content.ContentResolver
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import com.pcconnect.android.data.AndroidPhoneFileStore
 import com.pcconnect.android.data.PhoneFileStore
 import com.pcconnect.android.data.SavedPhoneFile
@@ -32,7 +35,9 @@ import java.io.OutputStream
 import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
+import java.security.MessageDigest
 import java.security.cert.CertificateException
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
@@ -75,6 +80,7 @@ data class FileTransferProgress(
     val fileName: String,
     val receivedBytes: Long,
     val totalBytes: Long,
+    val isUpload: Boolean = false,
 )
 
 enum class ConnectionState {
@@ -104,6 +110,7 @@ data class LiveSessionSnapshot(
     val sharedFiles: List<RemoteFileItem> = emptyList(),
     val activeTransfer: FileTransferProgress? = null,
     val savedFiles: List<SavedPhoneFile> = emptyList(),
+    val savedOnPcFiles: List<SavedPhoneFile> = emptyList(),
     val lastFileMessage: String? = null,
 )
 
@@ -124,6 +131,7 @@ class PcConnectClient(
 
     private val incomingTransfers = ConcurrentHashMap<String, IncomingFileTransfer>()
     private val controlWriteLock = Any()
+    private val mediaWriteLock = Any()
     private var sessionScope: CoroutineScope? = null
     private var controlSocket: SSLSocket? = null
     private var mediaSocket: SSLSocket? = null
@@ -650,6 +658,151 @@ class PcConnectClient(
         )
     }
 
+    fun pushFileToPc(uri: Uri, contentResolver: ContentResolver) {
+        val snap = _sessionState.value
+        if (snap.state != ConnectionState.CONNECTED) {
+            _sessionState.value = snap.copy(lastFileMessage = "Connect to your Windows PC first.")
+            return
+        }
+        if (!snap.capabilities.fileTransferAllowed) {
+            _sessionState.value = snap.copy(lastFileMessage = "File transfer is disabled on Windows Host.")
+            return
+        }
+        if (snap.activeTransfer != null) {
+            _sessionState.value = snap.copy(lastFileMessage = "Wait for the current file transfer to finish.")
+            return
+        }
+
+        sessionScope?.launch(Dispatchers.IO) {
+            val (displayName, resolvedSize) = queryUriMetadata(contentResolver, uri)
+            val fileId = UUID.randomUUID().toString().replace("-", "")
+            try {
+                val inputStream = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Could not open selected file.")
+
+                inputStream.use { input ->
+                    val maxBytes = 150L * 1024L * 1024L
+                    if (resolvedSize > maxBytes) {
+                        throw IllegalStateException("File exceeds 150 MB transfer limit.")
+                    }
+
+                    // If ContentResolver didn't provide exact size, spool to temp file to determine exact size cleanly.
+                    val workingFile = if (resolvedSize <= 0L) {
+                        val tmp = File.createTempFile("pcc_up_", ".part")
+                        tmp.outputStream().use { out -> input.copyTo(out) }
+                        tmp
+                    } else {
+                        null
+                    }
+
+                    try {
+                        val totalBytes = workingFile?.length() ?: resolvedSize
+                        if (totalBytes <= 0L || totalBytes > maxBytes) {
+                            throw IllegalStateException("File must be between 1 byte and 150 MB.")
+                        }
+
+                        _sessionState.value = _sessionState.value.copy(
+                            activeTransfer = FileTransferProgress(
+                                fileId = fileId,
+                                fileName = displayName,
+                                receivedBytes = 0L,
+                                totalBytes = totalBytes,
+                                isUpload = true,
+                            ),
+                            lastFileMessage = "Sending $displayName to PC…",
+                        )
+
+                        sendControl(
+                            JSONObject()
+                                .put("type", "FILE_PUSH_OFFER")
+                                .put("fileId", fileId)
+                                .put("fileName", displayName)
+                                .put("fileSize", totalBytes),
+                        )
+
+                        val mediaStream = if (isBluetoothSession) bluetoothSocket?.outputStream else mediaSocket?.outputStream
+                        val writeGuard = if (isBluetoothSession) controlWriteLock else mediaWriteLock
+                        if (mediaStream == null) {
+                            throw IllegalStateException("Media connection is unavailable.")
+                        }
+
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        val buffer = ByteArray(64 * 1024)
+                        var sentBytes = 0L
+
+                        val sourceStream = workingFile?.inputStream() ?: input
+                        sourceStream.use { src ->
+                            while (sessionScope?.isActive == true && _sessionState.value.state == ConnectionState.CONNECTED) {
+                                val read = src.read(buffer)
+                                if (read <= 0) break
+                                digest.update(buffer, 0, read)
+                                val chunkPayload = ProtocolCodec.buildFileChunkPayload(fileId, sentBytes, buffer, read)
+                                synchronized(writeGuard) {
+                                    ProtocolCodec.writeTaggedBinaryFrame(
+                                        mediaStream,
+                                        ProtocolCodec.FRAME_FILE_CHUNK,
+                                        chunkPayload,
+                                    )
+                                }
+                                sentBytes += read
+                                _sessionState.value = _sessionState.value.copy(
+                                    activeTransfer = FileTransferProgress(
+                                        fileId = fileId,
+                                        fileName = displayName,
+                                        receivedBytes = sentBytes,
+                                        totalBytes = totalBytes,
+                                        isUpload = true,
+                                    ),
+                                )
+                            }
+                        }
+
+                        val shaHex = digest.digest().joinToString("") { "%02X".format(it) }
+                        val donePayload = ProtocolCodec.buildFileCompletePayload(fileId, shaHex)
+                        synchronized(writeGuard) {
+                            ProtocolCodec.writeTaggedBinaryFrame(
+                                mediaStream,
+                                ProtocolCodec.FRAME_FILE_COMPLETE,
+                                donePayload,
+                            )
+                        }
+
+                        _sessionState.value = _sessionState.value.copy(
+                            lastFileMessage = "Verifying $displayName on Windows PC…",
+                        )
+                    } finally {
+                        workingFile?.delete()
+                    }
+                }
+            } catch (ex: Exception) {
+                _sessionState.value = _sessionState.value.copy(
+                    activeTransfer = null,
+                    lastFileMessage = "Could not send $displayName: ${ex.message}",
+                )
+            }
+        }
+    }
+
+    private fun queryUriMetadata(contentResolver: ContentResolver, uri: Uri): Pair<String, Long> {
+        var name = uri.lastPathSegment?.substringAfterLast('/') ?: "phone_file"
+        var size = -1L
+        runCatching {
+            contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0) {
+                        cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { name = it }
+                    }
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        size = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+        }
+        return AndroidPhoneFileStore.sanitizeFileName(name) to size
+    }
+
     fun clearFileMessage() {
         _sessionState.value = _sessionState.value.copy(lastFileMessage = null)
     }
@@ -857,6 +1010,22 @@ class PcConnectClient(
                     lastFileMessage = "Downloading $fileName…",
                 )
             }
+            "FILE_PUSH_COMPLETE_ACK" -> {
+                val savedName = msg.optString("fileName").ifBlank { "file" }
+                val folderName = msg.optString("folderName").ifBlank { "Received from Phone" }
+                val currentTransfer = _sessionState.value.activeTransfer
+                val totalSize = currentTransfer?.totalBytes ?: 0L
+                val savedEntry = SavedPhoneFile(
+                    name = savedName,
+                    sizeBytes = totalSize,
+                    locationLabel = "PC / $folderName",
+                )
+                _sessionState.value = _sessionState.value.copy(
+                    activeTransfer = null,
+                    savedOnPcFiles = listOf(savedEntry) + _sessionState.value.savedOnPcFiles.take(19),
+                    lastFileMessage = "Saved on PC: $savedName ($folderName)",
+                )
+            }
             "FILE_ERROR" -> {
                 val reason = msg.optString("reason", "File transfer failed.")
                 _sessionState.value = _sessionState.value.copy(
@@ -1041,6 +1210,7 @@ class PcConnectClient(
             isClipboardSyncEnabled = prev.isClipboardSyncEnabled,
             isBatterySaverMode = prev.isBatterySaverMode,
             savedFiles = prev.savedFiles,
+            savedOnPcFiles = prev.savedOnPcFiles,
         )
     }
 
