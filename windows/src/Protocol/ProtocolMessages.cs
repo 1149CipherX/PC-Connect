@@ -12,6 +12,7 @@ public static class ProtocolConstants
     public const int DefaultDiscoveryPort = 48250;
     public const int DefaultControlPort = 48251;
     public const int DefaultMediaPort = 48252;
+    public const int DefaultNovaSyncPort = 48253;
     public const int MaxControlMessageBytes = 256 * 1024;
     public const int MaxMediaPayloadBytes = 8 * 1024 * 1024;
     public const long MaxTransferFileBytes = 150L * 1024 * 1024;

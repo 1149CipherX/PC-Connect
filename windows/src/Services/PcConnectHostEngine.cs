@@ -60,6 +60,7 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
     private BluetoothRfcommHostService? _bluetooth;
     private TcpListener? _controlListener;
     private TcpListener? _mediaListener;
+    private NovaLanSyncServer? _novaSync;
     private CancellationTokenSource? _hostCts;
     private ActiveSessionRuntime? _activeSession;
     private string _bluetoothStatus = "Bluetooth offline";
@@ -257,6 +258,16 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
                 _ = Task.Run(() => AcceptControlLoopAsync(token), token);
                 _ = Task.Run(() => AcceptMediaLoopAsync(token), token);
 
+                _novaSync = new NovaLanSyncServer(
+                    ProtocolConstants.DefaultNovaSyncPort,
+                    () => _identity.GetCurrentPin(),
+                    () => _identity.HostName,
+                    () => _sharedFolderPath,
+                    () => ReceivedFolderPath,
+                    (name, path) => FileSavedOnPc?.Invoke(name, path),
+                    msg => LogMessage?.Invoke(msg));
+                _novaSync.Start();
+
                 _bluetooth = new BluetoothRfcommHostService();
                 _bluetoothStatus = "Starting Bluetooth RFCOMM…";
                 _ = Task.Run(async () =>
@@ -271,6 +282,8 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
             {
                 try { _discovery?.Dispose(); } catch { }
                 _discovery = null;
+                try { _novaSync?.Stop(); } catch { }
+                _novaSync = null;
                 try { _controlListener?.Stop(); } catch { }
                 try { _mediaListener?.Stop(); } catch { }
                 _controlListener = null;
@@ -302,6 +315,8 @@ public sealed class PcConnectHostEngine : IHostRuntimeService, IHostRequestServi
             _bluetooth = null;
             _bluetoothStatus = "Bluetooth offline";
 
+            try { _novaSync?.Stop(); } catch { }
+            _novaSync = null;
             try { _controlListener?.Stop(); } catch { }
             try { _mediaListener?.Stop(); } catch { }
             _controlListener = null;
